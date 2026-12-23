@@ -1,0 +1,13 @@
+# Candidate build inputs only. No history, local reviews, credentials or benchmark packs.
+**
+!Dockerfile
+!Cargo.toml
+!Cargo.lock
+!src/**/*.rs
+!src/**/*.js
+!src/**/*.css
+!src/**/*.html
+!migrations/*.sql
+!fixtures/demo/checkout.before.rs
+!fixtures/demo/checkout.after.rs
+!examples/workspace_preview.rs

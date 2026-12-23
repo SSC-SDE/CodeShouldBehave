@@ -1,0 +1,37 @@
+# Merge into .gitlab-ci.yml. The image must be reachable from your runners.
+csb-review:
+  image:
+    name: ghcr.io/ssc-sde/csb@${CSB_IMAGE_DIGEST}
+    entrypoint: [""]
+  timeout: 10 minutes
+  stage: test
+  variables:
+    GIT_DEPTH: "0"
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_SOURCE_PROJECT_ID == $CI_PROJECT_ID && $CSB_CI_APPROVED == "true"'
+  script:
+    - |
+      set -eu
+      test ! -e csb-review && test ! -L csb-review || exit 2
+      out=$(mktemp -d)
+      status=0
+      csb review \
+        --repo "$CI_PROJECT_DIR" \
+        --base "$CI_MERGE_REQUEST_DIFF_BASE_SHA" \
+        --head "$CI_COMMIT_SHA" \
+        --out-dir "$out" --allow-dirty --summary markdown || status=$?
+      case "$status" in 0|1) ;; *) exit "$status";; esac
+      csb verify --dir "$out"
+      mkdir -m 700 csb-review
+      if [ "$CI_PROJECT_VISIBILITY" = private ] && [ "${CSB_PRIVATE_ARTIFACTS:-}" = true ]; then
+        cp -R "$out/." csb-review/
+      else
+        cp "$out/summary.md" csb-review/
+      fi
+      exit "$status"
+  artifacts:
+    when: on_success
+    access: maintainer
+    paths:
+      - csb-review/
+    expire_in: 1 day

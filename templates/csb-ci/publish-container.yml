@@ -1,0 +1,69 @@
+# Inactive template. Activation requires a separately approved, pinned release.
+name: Publish csb container
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  publish:
+    if: github.repository == 'SSC-SDE/CodeShouldBehave' && github.ref_type == 'tag' && github.sha == vars.CSB_RELEASE_SOURCE_SHA && github.ref_name == vars.CSB_RELEASE_TAG && vars.CSB_PUBLICATION_APPROVED == 'true'
+    environment: csb-release
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      RUST_DIGEST: ${{ vars.CSB_RUST_DIGEST }}
+      ALPINE_DIGEST: ${{ vars.CSB_ALPINE_DIGEST }}
+      BINFMT_DIGEST: ${{ vars.CSB_BINFMT_DIGEST }}
+      BUILDKIT_DIGEST: ${{ vars.CSB_BUILDKIT_DIGEST }}
+      IMAGE: ghcr.io/ssc-sde/csb
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify source, approved bases and multi-platform builder
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]
+          for digest in "$RUST_DIGEST" "$ALPINE_DIGEST" "$BINFMT_DIGEST" "$BUILDKIT_DIGEST"; do
+            [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          done
+          # As with setup-qemu, only on the separately approved ephemeral builder.
+          docker run --privileged --rm "tonistiigi/binfmt@$BINFMT_DIGEST" --install arm64
+          docker buildx create --name csb-release --driver docker-container \
+            --driver-opt "image=moby/buildkit@$BUILDKIT_DIGEST" --use
+          docker buildx inspect --bootstrap > "$RUNNER_TEMP/platforms"
+          for arch in amd64 arm64; do grep -q "linux/$arch" "$RUNNER_TEMP/platforms"; done
+      - name: Publish the approved tag only and record the image index
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io' EXIT
+          unset GH_TOKEN
+          docker buildx build --platform linux/amd64,linux/arm64 \
+            --build-arg RUST_DIGEST --build-arg ALPINE_DIGEST \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --provenance=mode=max --sbom=true --metadata-file "$RUNNER_TEMP/csb-image.json" \
+            --tag "$IMAGE:$GITHUB_REF_NAME" --push .
+          digest=$(jq -er '."containerimage.digest" | select(test("^sha256:[0-9a-f]{64}$"))' "$RUNNER_TEMP/csb-image.json")
+          docker buildx imagetools inspect --raw "$IMAGE@$digest" > "$RUNNER_TEMP/csb-index.json"
+          jq -e '[.manifests[].platform | select(.os=="linux") | .architecture] | sort == ["amd64","arm64"]' "$RUNNER_TEMP/csb-index.json"
+          printf '%s@%s\n' "$IMAGE" "$digest" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: csb-oci-receipt
+          path: |
+            ${{ runner.temp }}/csb-image.json
+            ${{ runner.temp }}/csb-index.json
+          if-no-files-found: error
+          retention-days: 7

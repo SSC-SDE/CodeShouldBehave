@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self'; font-src 'self'; style-src 'self'; script-src 'none'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>CodeShouldBehave · Architecture before the diff</title>
+  <meta name="description" content="Understand what a PR changes in the architecture and behavior of the system before reading the code diff. Compare pinned Rust source and inspect the evidence.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://ssc-sde.github.io/CodeShouldBehave/">
+  <link rel="canonical" href="https://ssc-sde.github.io/CodeShouldBehave/">
+  <meta property="og:title" content="CodeShouldBehave · Architecture before the diff">
+  <meta property="og:description" content="Compare the system before and after a Rust change. Follow written contracts and decision paths to their source.">
+  <meta property="og:image" content="https://ssc-sde.github.io/CodeShouldBehave/assets/landing/architecture.webp">
+  <meta property="og:image:alt" content="CodeShouldBehave architecture review workspace showing a published Rust pull request.">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" href="assets/landing/favicon.png" type="image/png">
+  <link rel="preload" href="assets/landing/architecture.webp" as="image" fetchpriority="high">
+  <link rel="stylesheet" href="assets/landing.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="site-header wrap">
+    <a class="brand" href="./" aria-label="CodeShouldBehave home">CodeShouldBehave</a>
+    <nav aria-label="Main navigation">
+      <a class="nav-detail" href="#how-it-works">How it works</a>
+      <a class="nav-detail" href="#setup">Setup</a>
+      <a class="nav-detail" href="workspace/">Workspace</a>
+      <a href="https://github.com/SSC-SDE/CodeShouldBehave">GitHub</a>
+    </nav>
+  </header>
+  <main id="main">
+    <section class="hero wrap" aria-labelledby="hero-title">
+      <div class="hero-copy">
+        <p class="eyebrow">Architectural Storyboard · Rust</p>
+        <h1 id="hero-title">What changes in<br>the system?</h1>
+        <p class="hero-description">Compare the architecture before and after a pull request. Trace changes in behavior to the source before reading the diff.</p>
+        <div class="hero-actions">
+          <a class="button" href="workspace/">Open public workspace</a>
+          <a class="text-link" href="#setup">Set up a review</a>
+        </div>
+      </div>
+      <section class="cli-quickstart" aria-labelledby="local-title">
+        <h2 id="local-title">Review two local commits</h2>
+        <p>With <code>csb</code> installed, run this from a clean, authorized clone. Choose a new output directory.</p>
+        <pre tabindex="0" aria-label="Local review commands"><code>csb review --repo . \
+  --base "$(git rev-parse HEAD~1)" \
+  --head "$(git rev-parse HEAD)" \
+  --out-dir review
+csb verify --dir review
+csb serve --dir review --open</code></pre>
+        <p>The report contains private source. Keep it local. A review exit code of 1 means coverage is incomplete.</p>
+      </section>
+    </section>
+    <section class="walkthrough wrap" id="how-it-works" aria-labelledby="walkthrough-title">
+      <div class="section-heading">
+        <h2 id="walkthrough-title">How to read a change</h2>
+        <p>Start with the paired comparison. Separate what the code declares from what might happen when it runs. Then open the evidence behind a review question.</p>
+        <p class="capture-note">Historical example: the retry policy in CodeShouldBehave. The images show earlier detail views, not the new storyboard.</p>
+      </div>
+      <ol class="steps">
+        <li class="step">
+          <div class="step-copy">
+            <span class="step-number">01</span>
+            <h3>Which build contract changed?</h3>
+            <p>Compare declarations, signatures and dependencies. Here the map marks a package relationship as unresolved. It cannot tell you whether the build succeeds.</p>
+            <a class="text-link" href="workspace/">Inspect a public comparison</a>
+          </div>
+          <figure class="frame">
+            <img src="assets/landing/architecture.webp" width="1320" height="560" decoding="async" alt="Architecture dependency map for a published pull request review.">
+          </figure>
+        </li>
+        <li class="step">
+          <div class="step-copy">
+            <span class="step-number">02</span>
+            <h3>Which path could run?</h3>
+            <p>Follow the decision in <code>retry_decision</code>. The function tests the failure class. The diagram shows a written branch, not a record of an actual retry.</p>
+          </div>
+          <figure class="frame">
+            <img src="assets/landing/detail.webp" width="1320" height="900" decoding="async" alt="Low-level design control-flow graph for retry_decision in a published review.">
+          </figure>
+        </li>
+        <li class="step">
+          <div class="step-copy">
+            <span class="step-number">03</span>
+            <h3>What if a cancelled job reaches its last attempt?</h3>
+            <p>In the proposal, the cancellation check returns before the attempt limit is tested. Inspect the pinned lines and compare the baseline before concluding that behavior changed.</p>
+            <a class="text-link" href="https://github.com/SSC-SDE/CodeShouldBehave/blob/b312bbf3c3f01299d04745b73ca3b81d24582a40/src/retry_policy/src/lib.rs#L25-L51">View the example source <span aria-hidden="true">↗</span></a>
+          </div>
+          <figure class="frame">
+            <img src="assets/landing/source.webp" width="1285" height="300" decoding="async" alt="Exact proposal source for retry_decision from a published CodeShouldBehave review.">
+          </figure>
+        </li>
+      </ol>
+    </section>
+    <section class="honesty" aria-labelledby="honesty-title">
+      <div class="wrap honesty-grid">
+        <div class="honesty-lead">
+          <h2 id="honesty-title">Where the evidence stops</h2>
+          <p>Look for what is verified in source, what is inferred and what remains unknown. Older reports without a story still open in detail.</p>
+        </div>
+        <div class="honesty-columns">
+          <div>
+            <h3>What it shows</h3>
+            <ul>
+              <li>Observed architecture changes</li>
+              <li>Supported local flow</li>
+              <li>Exact commit, path, blob and line</li>
+              <li>Coverage gaps and deferred detail</li>
+            </ul>
+          </div>
+          <div>
+            <h3>What it refuses to claim</h3>
+            <ul>
+              <li>Runtime behavior</li>
+              <li>Merge approval</li>
+              <li>Complete coverage of unsupported files</li>
+              <li>A substitute revision when evidence is missing</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </section>
+    <section class="setup" id="setup" aria-labelledby="setup-title">
+      <div class="wrap">
+        <div class="section-heading">
+          <h2 id="setup-title">Set up a review</h2>
+          <p>The A2 update is a local candidate. The installation paths below do not imply a new release or a live deployment.</p>
+        </div>
+        <div class="setup-rows">
+          <article class="setup-row">
+            <div>
+              <h3>Local CLI and Docker</h3>
+              <p>From verified tool source, use <code>cargo install --locked --path . --bin csb</code>. For Docker, use an approved <code>ghcr.io/ssc-sde/csb</code> digest, a read-only clone and separate private output.</p>
+              <p>Review uses committed objects without an App token. Verify the manifest before opening a report from a trusted producer.</p>
+            </div>
+            <a class="button" href="https://github.com/SSC-SDE/CodeShouldBehave/blob/main/docs/CLI_USAGE.md">Read the CLI guide <span aria-hidden="true">↗</span></a>
+          </article>
+          <article class="setup-row">
+            <div>
+              <h3>GitHub Actions + Pages</h3>
+              <p>Confirm the source scope, pinned analyzer, Pages configuration and budget controls before enabling checks.</p>
+            </div>
+            <a class="button" href="https://github.com/SSC-SDE/CodeShouldBehave/blob/main/templates/public-ci/README.md">Read the setup guide <span aria-hidden="true">↗</span></a>
+          </article>
+          <article class="setup-row">
+            <div>
+              <h3>GitHub App</h3>
+              <p>Use the local broker to review an accessible PR. Hosted setup is separate: an administrator selects paths and decides whether to publish source excerpts. Installation and consent alone never activate checks.</p>
+            </div>
+            <a class="text-link" href="https://github.com/SSC-SDE/CodeShouldBehave/blob/main/docs/GITHUB_APP_ONBOARDING_PLAN.md">View App progress <span aria-hidden="true">↗</span></a>
+          </article>
+        </div>
+        <p class="scope-note">Experimental and advisory. A completed Architecture check is not a merge approval. Published reports are public and require no sign-in.</p>
+      </div>
+    </section>
+  </main>
+  <footer class="site-footer wrap">
+    <div class="footer-brand">
+      <p>CodeShouldBehave</p>
+      <p>Open-source Rust review. Experimental and advisory.</p>
+    </div>
+    <nav aria-label="Project information">
+      <a href="workspace/">Workspace</a>
+      <a href="index.json">Report index</a>
+      <a href="https://github.com/SSC-SDE/CodeShouldBehave/blob/main/CHANGELOG.md">Changelog</a>
+      <a href="LICENSE">MIT license</a>
+      <a href="THIRD_PARTY_NOTICES.md">Third-party notices</a>
+      <a href="https://github.com/SSC-SDE/CodeShouldBehave/blob/main/SECURITY.md">Security</a>
+    </nav>
+  </footer>
+</body>
+</html>

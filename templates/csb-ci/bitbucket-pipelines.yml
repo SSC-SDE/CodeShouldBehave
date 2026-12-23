@@ -1,0 +1,30 @@
+# Merge into bitbucket-pipelines.yml.
+image: ghcr.io/ssc-sde/csb@${{CSB_IMAGE_DIGEST}}
+
+pipelines:
+  pull-requests:
+    "**":
+      - step:
+          name: CodeShouldBehave review
+          max-time: 10
+          clone:
+            depth: full
+          script:
+            - |
+              set -eu
+              test "${CSB_CI_APPROVED:-}" = true
+              test ! -e csb-review && test ! -L csb-review || exit 2
+              out=$(mktemp -d)
+              status=0
+              csb review \
+                --repo "$BITBUCKET_CLONE_DIR" \
+                --base "$BITBUCKET_PR_DESTINATION_COMMIT" \
+                --head "$BITBUCKET_COMMIT" \
+                --out-dir "$out" --allow-dirty --summary markdown || status=$?
+              case "$status" in 0|1) ;; *) exit "$status";; esac
+              csb verify --dir "$out"
+              mkdir -m 700 csb-review
+              cp "$out/summary.md" csb-review/
+              exit "$status"
+          artifacts:
+            - csb-review/**

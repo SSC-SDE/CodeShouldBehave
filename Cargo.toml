@@ -1,0 +1,80 @@
+[package]
+name = "flowdiff"
+version = "0.2.0-rc.1"
+edition = "2024"
+rust-version = "1.87"
+description = "Lightweight local behavioral Git review with flowchart diffs"
+license = "MIT"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[features]
+default = []
+server = ["dep:axum", "dep:tokio", "dep:toml"]
+github-app = ["server", "dep:ureq", "dep:base64", "dep:ring", "tokio/time"]
+
+[[example]]
+name = "workspace_preview"
+required-features = ["server"]
+
+[[bin]]
+name = "csb"
+path = "src/bin/csb.rs"
+
+[[bin]]
+name = "csb-public-report"
+path = "src/bin/csb_public_report.rs"
+required-features = ["server"]
+
+[dependencies]
+ring = { version = "=0.17.14", optional = true }
+base64 = { version = "=0.23.1", optional = true }
+ureq = { version = "=3.5.0", default-features = false, features = ["rustls"], optional = true }
+sha2 = { version = "=0.11.0", default-features = false }
+rusqlite = { version = "=0.40.2", default-features = false, features = ["bundled", "backup"] }
+tree-sitter = { version = "=0.25.10", default-features = false }
+tree-sitter-rust = "=0.24.2"
+axum = { version = "=0.8.9", default-features = false, features = ["http1", "json", "query", "tokio"], optional = true }
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.151"
+tokio = { version = "~1.51", default-features = false, features = ["macros", "net", "rt-multi-thread"], optional = true }
+toml = { version = "=0.9.8", default-features = false, features = ["parse", "serde", "std"], optional = true }
+
+[dev-dependencies]
+http-body-util = "=0.1.5"
+tower = { version = "=0.5.3", default-features = false, features = ["util"] }
+
+[[bin]]
+name = "csb-onboarding"
+path = "src/bin/csb_onboarding.rs"
+required-features = ["server"]
+
+[[bin]]
+name = "csb-app-preview"
+path = "src/bin/csb_app_preview.rs"
+required-features = ["server"]
+
+[[bin]]
+name = "csb-app-host"
+path = "src/bin/csb_app_host.rs"
+required-features = ["github-app"]
+
+[[bin]]
+name = "csb-app-pr-worker"
+path = "src/bin/csb_app_pr_worker.rs"
+required-features = ["github-app"]
+
+[[bin]]
+name = "csb-app-operator"
+path = "src/bin/csb_app_operator.rs"
+required-features = ["github-app"]
+
+[[bin]]
+name = "csb-app-recovery"
+path = "src/bin/csb_app_recovery.rs"
+required-features = ["github-app"]
