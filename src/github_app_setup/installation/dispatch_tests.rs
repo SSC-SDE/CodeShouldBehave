@@ -137,6 +137,10 @@ struct Harness {
 }
 impl Harness {
     fn new() -> Self {
+        Self::with_webhook(true)
+    }
+
+    fn with_webhook(webhook: bool) -> Self {
         let f = Fixture::new();
         let queue = f.queue();
         let key = signer();
@@ -211,7 +215,7 @@ impl Harness {
         let dispatcher = AppDispatcher::new(AppDispatchConfig {
             budget: Arc::new(AppRequestBudget::new(storage(), 1).unwrap()),
             queue,
-            inbox,
+            inbox: webhook.then_some(inbox),
             broker: Arc::new(broker),
             worker: worker.clone(),
             reports,
@@ -387,9 +391,10 @@ fn idle_reconciliation_repairs_tracked_head_changes_without_replaying_checks() {
 }
 
 #[test]
-fn missed_first_webhook_is_discovered_analyzed_and_delivered_without_an_event() {
-    let h = Harness::new();
-    h.sql("DELETE FROM app_webhook_inbox");
+fn polling_without_a_webhook_delivers_a_discovered_pr_and_ignores_queued_events() {
+    let h = Harness::with_webhook(false);
+    assert_eq!(h.dispatcher.tick().unwrap(), DispatchOutcome::Idle);
+    h.sql("UPDATE app_pr_discovery_cursors SET next_scan_at=0");
     h.api.discover_existing.store(true, Ordering::SeqCst);
     assert_eq!(h.dispatcher.tick().unwrap(), DispatchOutcome::Idle);
     assert_eq!(h.dispatcher.tick().unwrap(), DispatchOutcome::Analyzed);

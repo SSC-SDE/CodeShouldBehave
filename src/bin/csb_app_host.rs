@@ -342,7 +342,7 @@ async fn run() -> Result<(), ()> {
                     .map_err(|_| ())?,
                 ),
                 queue,
-                inbox: inbox_handle.ok_or(())?,
+                inbox: inbox_handle,
                 broker,
                 worker,
                 reports: reports.clone(),

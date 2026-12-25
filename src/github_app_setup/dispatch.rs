@@ -12,7 +12,7 @@ pub enum DispatchOutcome {
 pub struct AppDispatcher {
     queue: Arc<AppExecutionQueue>,
     budget: Arc<AppRequestBudget>,
-    inbox: Arc<AppWebhookInbox>,
+    inbox: Option<Arc<AppWebhookInbox>>,
     broker: Arc<GitHubInstallationBroker>,
     worker: Arc<dyn AppPrWorker>,
     reports: Arc<AppReportStore>,
@@ -24,7 +24,7 @@ pub struct AppDispatcher {
 pub struct AppDispatchConfig {
     pub queue: Arc<AppExecutionQueue>,
     pub budget: Arc<AppRequestBudget>,
-    pub inbox: Arc<AppWebhookInbox>,
+    pub inbox: Option<Arc<AppWebhookInbox>>,
     pub broker: Arc<GitHubInstallationBroker>,
     pub worker: Arc<dyn AppPrWorker>,
     pub reports: Arc<AppReportStore>,
@@ -61,7 +61,11 @@ impl AppDispatcher {
         }
         // Discovery/status faults must not starve already-admitted deterministic work.
         let mut auxiliary_deferred = self.queue.discover_one(&self.budget, &self.broker).is_err();
-        if let Some(n) = self.inbox.claim()? {
+        let notification = match &self.inbox {
+            Some(inbox) => inbox.claim()?.map(|n| (inbox, n)),
+            None => None,
+        };
+        if let Some((inbox, n)) = notification {
             let target = if n.pr_number.is_some() {
                 n.pr_number
             } else {
@@ -89,7 +93,7 @@ impl AppDispatcher {
                                 pr,
                                 &session,
                             )?;
-                            self.inbox.finish(&n)?;
+                            inbox.finish(&n)?;
                             Ok(value)
                         } else {
                             self.queue.reconcile_notification(&n, &session)
@@ -97,18 +101,18 @@ impl AppDispatcher {
                         match result {
                             Ok(_) => {}
                             Err(SetupError::Invalid) => {
-                                self.inbox.finish(&n)?;
+                                inbox.finish(&n)?;
                             }
                             Err(e) => return Err(e),
                         }
                     }
                     Err(SetupError::Denied) => {
-                        let _ = self.inbox.finish(&n);
+                        let _ = inbox.finish(&n);
                     }
                     Err(e) => return Err(e),
                 }
             } else {
-                let _ = self.inbox.finish(&n);
+                let _ = inbox.finish(&n);
             }
         }
         if let Some(id) = self.queue.pending_progress()? {
