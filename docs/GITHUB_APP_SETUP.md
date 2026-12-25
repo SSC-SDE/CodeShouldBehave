@@ -52,13 +52,18 @@ dispatch, workers or public reports. Do not try to sign in against GitHub.
 cargo build --locked --offline --features github-app --bin csb-app-host
 umask 077
 state=$(mktemp -d)
+SETUP_ORIGIN=https://setup.example.test
 printf '%s' 'synthetic-fixture-not-a-real-credential' > "$state/client-secret"
 target/debug/csb-app-host --listen 127.0.0.1:18081 --state "$state/app" \
   --app-id 1 --client-id fixture --origin "$SETUP_ORIGIN" \
-  --client-secret-file "$state/client-secret" --dispatch-mode paused
+  --client-secret-file "$state/client-secret"
 ```
 
-Open `/github-app/setup` at the private loopback listener for onboarding.
+Omit dispatch and report options for the setup-only host. Open
+`/github-app/setup` on private loopback to inspect onboarding. The capability
+route (`/v1/github-app/capability`) reports activation off and Checks
+unavailable; `/workspace` does not serve reports in this mode.
+
 For the supported local review path, build and run the offline `csb`
 review/verify/serve commands in the [README](../README.md); use only pinned
 synthetic or independently approved commits and new private output paths.
@@ -80,6 +85,82 @@ The advisory Check links to the review only after complete readback. It
 uses source-free wording, not excerpts or reviewer-supplied text. Legacy
 signed results retain their original detail links and conclusions.
 
+The hosted candidate rejects private repositories and fork comparisons.
+Use the [local CLI](CLI_USAGE.md) for private reviews. Do not publish private
+output to the report origin or Pages. The hosted profile also needs Checks:
+Write and webhook delivery; the local device-flow permission set is not
+sufficient. Verify permission and event changes with the existing App owner
+before asking any installation to grant them.
+
+For a later approved public canary, keep Metadata, Contents, and Pull
+requests at Read, and request only Checks: Write in addition. Keep user
+authorization expiry enabled. Set the webhook to the approved setup origin
+at `/v1/github-app/webhook` and subscribe to `pull_request`, `check_run`,
+and `repository`. Verify GitHub's installation, installation-repositories
+and ping deliveries as well, including removal, suspension and deletion.
+Use an existing authorized installation narrowed to one synthetic public
+repository; the owner of each affected installation must approve any new
+permissions before the hosted workflow can use them. Do not migrate or
+silently activate existing installations.
+
+## Separate private report viewer · local qualification only
+
+`csb-app-private-reports` is a separate HTTPS origin behind an owner-managed
+proxy, with its own private state and loopback listener. It is not a mode of
+the public host, does not start workers, and does not admit private PRs. Do
+not register a new GitHub App. The existing App would need a separately
+approved callback on the private origin before actual GitHub sign-in:
+`https://<private-origin>/v1/github-app/callback`. Keep the existing setup
+callback unchanged. Forward the canonical `Host` from the trusted HTTPS
+proxy and overwrite `X-CSB-Client-IP` with the proxy's trusted client
+address for private login throttling. Never forward a client-provided value.
+Suppress OAuth query strings, cookies, report IDs and private body content
+in all ingress logs. Do not mount this origin on public Pages.
+
+For offline local qualification, use an owner-only canonical state path
+outside all public artifact roots, under a trusted non-replaceable parent.
+Use a new state directory: the experimental unsigned schema is refused.
+`stage` verifies a detached 64-byte Ed25519 signature over the exact
+mode-0600 JSON input, using a pinned 32-byte raw verification key file.
+Provision these files from a trusted, independently qualified producer
+offline. The service never holds the signing key. A valid signature binds
+the declaration and bytes, but does not independently qualify the producer.
+Required fields are `schema` (`csb-private-report-input-v1`), `app_id`,
+`engine_sha256`, `baseline`, `proposal`, `installation_id`, `repository_id`,
+`viewer_ids`, `scope_sha256`, `expires_at_s` (UTC epoch seconds, at most seven
+days ahead), and `resources`.
+Each resource has a `resource` selector (`{"kind":"metadata"}`,
+`{"kind":"detail"}`, `{"kind":"chunk","number":1}`, or `{"kind":"export"}`)
+and a `body` string containing JSON or, for export, Markdown.
+
+```sh
+cargo build --locked --offline --features github-app --bin csb-app-private-reports
+target/debug/csb-app-private-reports stage --state "$PRIVATE_STATE" \
+  --app-id 5203296 --input "$PRIVATE_INPUT" --signature-file "$SIGNATURE" \
+  --artifact-key-file "$ARTIFACT_KEY"
+target/debug/csb-app-private-reports revoke --state "$PRIVATE_STATE" \
+  --app-id 5203296 --report "$REPORT_ID" --artifact-key-file "$ARTIFACT_KEY"
+```
+
+The `stage` output is the opaque report ID. Keep it private. The viewer
+routes are `/reports/<id>`, `/reports/<id>/detail`, `/reports/<id>/chunks/<n>`
+and `/reports/<id>/export`; authentication and current repository access
+are required on each request. `serve` also requires `--listen`, `--origin`,
+`--client-id` and `--client-secret-file`; see its local usage. Never use
+production credentials for synthetic qualification. Private source and
+report IDs must not appear in Checks or public exports. Revocation removes
+the staged resource payloads; expiry denies access before cleanup. Run
+`prune-expired` periodically with the same state, App ID and artifact key;
+each invocation deletes a bounded batch. Do not restore an artifact database
+to service from a stale backup: keep the old origin off and restage into
+fresh state only from a current verified allowlist and revocation record.
+Do not copy this state to public hosting. Independent Linux, proxy, live
+OAuth and producer provenance acceptance remain required before connecting
+production or enabling private admission.
+
 ## Historical local device-flow evidence
 
-The live device-code initiation and cancellation were verified against this Client ID. Reviewer login and repository PR discovery also succeeded. Authenticated PR33 fetch, generation and dark-workspace source review succeeded. Fork and revocation cases remain tracked in [connection evidence](evidence/github-app-local/acceptance.md). Registration alone does not complete the Phase 3 release or real HLD/LLD features.
+The live device-code initiation and cancellation were verified against this
+Client ID. Reviewer login, repository PR discovery and authenticated PR33
+review succeeded. Those historical checks do not qualify current hosted
+permissions, revocation or report delivery.

@@ -47,6 +47,8 @@ mod dispatch;
 mod execution;
 #[cfg(feature = "github-app")]
 mod pr_worker;
+#[cfg(all(feature = "github-app", unix))]
+pub mod private_reports;
 #[cfg(feature = "github-app")]
 mod report_host;
 #[cfg(feature = "github-app")]
@@ -346,6 +348,31 @@ impl<P: GitHubSetupProvider> AppSetupHost<P> {
         code: &str,
         at: i64,
     ) -> Result<LoginComplete> {
+        let hint = self.claim_login_state(state, browser, code, at)?;
+        // Consume state before network exchange. Failed exchange requires a new login.
+        let credential = self
+            .provider
+            .exchange_code(code, &self.config.callback_url(), browser)?;
+        if credential.expires_at_s <= at.max(now()?) {
+            return Err(SetupError::Authentication);
+        }
+        let snapshot = self.provider.current_access(&credential)?;
+        let choices = self.choices(&credential, snapshot)?;
+        if choices.is_empty()
+            || hint.is_some_and(|id| !choices.iter().any(|r| r.installation_id == id))
+        {
+            return Err(SetupError::Denied);
+        }
+        self.issue_session(credential, hint, at)
+    }
+
+    fn claim_login_state(
+        &self,
+        state: &str,
+        browser: &str,
+        code: &str,
+        at: i64,
+    ) -> Result<Option<i64>> {
         if !valid_secret(state)
             || !valid_secret(browser)
             || code.is_empty()
@@ -372,20 +399,15 @@ impl<P: GitHubSetupProvider> AppSetupHost<P> {
             tx.commit().map_err(db)?;
             hint
         };
-        // Consume state before network exchange. Failed exchange requires a new login.
-        let credential = self
-            .provider
-            .exchange_code(code, &self.config.callback_url(), browser)?;
-        if credential.expires_at_s <= at.max(now()?) {
-            return Err(SetupError::Authentication);
-        }
-        let snapshot = self.provider.current_access(&credential)?;
-        let choices = self.choices(&credential, snapshot)?;
-        if choices.is_empty()
-            || hint.is_some_and(|id| !choices.iter().any(|r| r.installation_id == id))
-        {
-            return Err(SetupError::Denied);
-        }
+        Ok(hint)
+    }
+
+    fn issue_session(
+        &self,
+        credential: UserCredential,
+        hint: Option<i64>,
+        at: i64,
+    ) -> Result<LoginComplete> {
         let at = at.max(now()?);
         if credential.expires_at_s <= at {
             return Err(SetupError::Authentication);

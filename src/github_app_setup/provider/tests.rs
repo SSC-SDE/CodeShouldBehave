@@ -56,6 +56,48 @@ fn installation() -> Value {
 fn repo() -> Value {
     json!({"id":30,"name":"repo","owner":{"login":"owner"},"private":false,"visibility":"public","permissions":{"admin":true}})
 }
+#[cfg(unix)]
+#[test]
+fn private_viewer_requires_current_app_installation_repo_and_read_permission() {
+    use crate::github_app_setup::private_reports::PrivateReportProvider;
+    let authorize = |installations, repositories| {
+        provider(vec![
+            ("/user", Ok(json!({"id":101}))),
+            ("/user/installations?per_page=100&page=1", Ok(installations)),
+            ("/user/installations/20/repositories?per_page=100&page=1", Ok(repositories)),
+        ]).authorize_private_repository(&credential(), 20, 30)
+    };
+    let mut i = installation();
+    i["permissions"].as_object_mut().unwrap().remove("checks");
+    let installs = json!({"total_count":1,"installations":[i]});
+    let r = json!({"id":30,"private":true,"visibility":"private","archived":false,"permissions":{"admin":false,"pull":true}});
+    assert_eq!(authorize(installs.clone(), json!({"total_count":1,"repositories":[r]})), Ok(()));
+    for (path, value) in [
+        ("id", json!(31)),
+        ("private", json!(false)),
+        ("visibility", json!("internal")),
+        ("archived", json!(true)),
+        ("permissions", json!({"admin":true,"pull":false})),
+        ("permissions", json!({})),
+    ] {
+        let mut repo = r.clone();
+        repo[path] = value;
+        assert_eq!(authorize(installs.clone(), json!({"total_count":1,"repositories":[repo]})), Err(SetupError::Denied));
+    }
+    assert_eq!(authorize(installs, json!({"total_count":1001,"repositories":[r]})), Err(SetupError::Capacity));
+
+    for (path, value) in [("id", json!(21)), ("app_id", json!(11)), ("suspended_at", json!("synthetic")), ("permissions", json!({"metadata":"read","contents":"read"}))] {
+        let mut i = installation();
+        i[path] = value;
+        let p = provider(vec![
+            ("/user", Ok(json!({"id":101}))),
+            ("/user/installations?per_page=100&page=1", Ok(json!({"total_count":1,"installations":[i]}))),
+        ]);
+        assert_eq!(p.authorize_private_repository(&credential(),20,30), Err(SetupError::Denied));
+    }
+    let wrong_viewer = provider(vec![("/user", Ok(json!({"id":102})))]);
+    assert_eq!(wrong_viewer.authorize_private_repository(&credential(),20,30), Err(SetupError::Authentication));
+}
 #[test]
 fn web_exchange_uses_pkce_and_current_numeric_user() {
     let p = provider(vec![

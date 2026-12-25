@@ -100,7 +100,7 @@ struct Selection {
     installation_id: i64,
     repository_id: i64,
 }
-fn cookie(headers: &HeaderMap, name: &str) -> Result<String> {
+pub(super) fn cookie(headers: &HeaderMap, name: &str) -> Result<String> {
     let mut found = None;
     for header in headers.get_all(header::COOKIE) {
         for part in header
@@ -127,7 +127,7 @@ fn origin<P: GitHubSetupProvider>(headers: &HeaderMap, host: &AppSetupHost<P>) -
     }
     Ok(())
 }
-fn set_cookie(response: &mut Response, name: &str, value: &str, age: i64) {
+pub(super) fn set_cookie(response: &mut Response, name: &str, value: &str, age: i64) {
     if let Ok(v) = HeaderValue::from_str(&format!(
         "{name}={value}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age={age}"
     )) {

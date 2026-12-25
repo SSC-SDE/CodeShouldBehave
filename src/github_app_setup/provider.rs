@@ -10,6 +10,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(unix)]
+mod private;
+
 const API: &str = "https://api.github.com";
 const EXCHANGE: &str = "https://github.com/login/oauth/access_token";
 const MAX_REQUESTS: usize = 32;
@@ -109,14 +112,20 @@ struct Pass<'a> {
     transport: &'a dyn Transport,
     start: Instant,
     requests: usize,
+    request_limit: usize,
     bytes: usize,
 }
 impl<'a> Pass<'a> {
     fn new(transport: &'a dyn Transport) -> Self {
+        Self::bounded(transport, MAX_REQUESTS)
+    }
+
+    fn bounded(transport: &'a dyn Transport, request_limit: usize) -> Self {
         Self {
             transport,
             start: Instant::now(),
             requests: 0,
+            request_limit,
             bytes: 0,
         }
     }
@@ -124,7 +133,7 @@ impl<'a> Pass<'a> {
         let remaining = DEADLINE
             .checked_sub(self.start.elapsed())
             .ok_or(SetupError::Unavailable)?;
-        if self.requests >= MAX_REQUESTS {
+        if self.requests >= self.request_limit {
             return Err(SetupError::Capacity);
         }
         self.requests += 1;

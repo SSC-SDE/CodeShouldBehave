@@ -132,10 +132,10 @@ untrusted users. Keep the directory immutable while serving.
 To preview an **already approved and assembled** public site locally,
 use `csb serve --dir "$SITE" --site-sha256 "$TRUSTED_SITE_SHA256"`. Take
 the receipt from the trusted assembler, not from an untrusted directory.
-`/` opens the landing; `/workspace/` reads the public index. This is not a
-publication or consent check. A single raw public bundle, private broker
-artifact or SQLite database is not a site. Use the authorized App for
-private workspace reviews and the public exporter for public bundles.
+`/` opens the landing; `/workspace/` reads the public index. A nested path
+ending in `/` serves `index.html` only when that exact file is a verified
+manifest member. This is not a publication or consent check. A raw public
+bundle, private broker artifact or SQLite database is not a site.
 
 ### `csb verify`
 

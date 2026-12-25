@@ -109,10 +109,19 @@ fn handle(input: impl Read, stream: &mut impl Write, site: &Inventory, host: IpA
         respond(stream, 400, "text/plain", b"Bad request\n", head);
         return;
     };
-    let name = match path.as_str() {
-        "/" => "index.html",
-        "/workspace/" => "workspace/index.html",
-        _ => path.strip_prefix('/').unwrap_or(""),
+    let Some(name) = path.strip_prefix('/') else {
+        respond(stream, 404, "text/plain", b"Not found\n", head);
+        return;
+    };
+    // Resolve directory indexes only against the checked inventory.
+    let index;
+    let name = if name.is_empty() {
+        "index.html"
+    } else if name.ends_with('/') {
+        index = format!("{name}index.html");
+        &index
+    } else {
+        name
     };
     if let Some(bytes) = site.member(name) {
         respond(stream, 200, content_type(Path::new(name)), &bytes, head);
@@ -247,6 +256,7 @@ mod tests {
         assert!(get("/").ends_with("landing"));
         let page = get("/workspace/?review=1");
         assert!(page.ends_with("workspace") && !page.contains("Access-Control-Allow-Origin"));
+        assert!(get("/workspace").starts_with("HTTP/1.1 404"));
         assert!(request("HEAD", "/index.json", "localhost").ends_with("\r\n\r\n"));
         assert!(request("POST", "/", "localhost").starts_with("HTTP/1.1 405"));
         assert!(request("GET", "/", "other.invalid").starts_with("HTTP/1.1 400"));
