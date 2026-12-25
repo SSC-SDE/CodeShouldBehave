@@ -1163,6 +1163,7 @@ mod tests {
             Storage::open(&f.root.join("state.db"), &f.root.join("artifacts")).unwrap(),
             1,
             vec![9; 32],
+            PublicWebhookScope::new(2, 3).unwrap(),
         )
         .unwrap();
         let body =

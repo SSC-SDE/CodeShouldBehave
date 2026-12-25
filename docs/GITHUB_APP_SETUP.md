@@ -94,14 +94,24 @@ before asking any installation to grant them.
 
 For a later approved public canary, keep Metadata, Contents, and Pull
 requests at Read, and request only Checks: Write in addition. Keep user
-authorization expiry enabled. Set the webhook to the approved setup origin
-at `/v1/github-app/webhook` and subscribe to `pull_request`, `check_run`,
+authorization expiry enabled. Set the webhook to the approved dedicated
+webhook origin at `/v1/github-app/webhook` and subscribe to `pull_request`, `check_run`,
 and `repository`. Verify GitHub's installation, installation-repositories
 and ping deliveries as well, including removal, suspension and deletion.
-Use an existing authorized installation narrowed to one synthetic public
-repository; the owner of each affected installation must approve any new
-permissions before the hosted workflow can use them. Do not migrate or
-silently activate existing installations.
+Use an authorized installation narrowed to one synthetic public repository.
+Supply `--webhook-secret-file`, `--webhook-installation-id` and
+`--webhook-repository-id` together. With all three omitted the route is absent.
+A partial configuration fails startup. The receiver checks the exact pinned
+identities and public visibility before durable intake and only persists a
+public notification projection; a signed privatization or removal may only
+fence the pinned repository. Do not point the App webhook at the ordinary
+setup vhost. Use a dedicated no-log TLS ingress like
+`templates/github-app/isolated-webhook-apache.conf`.
+An App webhook is global: GitHub can still transmit private metadata to the
+first TLS terminator. An application denial is not a provider-side filter.
+Each affected installation owner must approve any new grant; the existing
+private installation is not a canary. See `docs/MARKETPLACE_FIRST_LAUNCH.md`
+for the approval gates.
 
 ## Separate private report viewer · local qualification only
 

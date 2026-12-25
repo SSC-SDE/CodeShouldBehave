@@ -241,9 +241,14 @@ impl GitHubWebProvider {
             .map_err(|_| SetupError::Capacity)?;
         Ok(Permit(&self.active))
     }
-}
-impl GitHubSetupProvider for GitHubWebProvider {
-    fn exchange_code(&self, code: &str, callback: &str, verifier: &str) -> Result<UserCredential> {
+
+    fn exchange_token(
+        &self,
+        pass: &mut Pass<'_>,
+        code: &str,
+        callback: &str,
+        verifier: &str,
+    ) -> Result<(String, i64)> {
         if callback != self.config.callback_url()
             || !valid_secret(verifier)
             || code.is_empty()
@@ -251,8 +256,6 @@ impl GitHubSetupProvider for GitHubWebProvider {
         {
             return Err(SetupError::Invalid);
         }
-        let _permit = self.permit()?;
-        let mut pass = Pass::new(self.transport.as_ref());
         let value = pass.request(ProviderRequest {
             path: EXCHANGE,
             token: None,
@@ -285,9 +288,34 @@ impl GitHubSetupProvider for GitHubWebProvider {
                 .ok_or(SetupError::Authentication)?,
         };
         let expires = now()?.checked_add(ttl).ok_or(SetupError::Authentication)?;
-        let credential = UserCredential::verified(token.into(), 1, expires)?;
-        let user = pass.get("/user", credential.token())?;
-        UserCredential::verified(token.into(), id(&user, "id")?, expires)
+        Ok((
+            UserCredential::verified(token.into(), 1, expires)?.token,
+            expires,
+        ))
+    }
+
+    /// The Marketplace authority uses the token for a single subscription
+    /// readback and revokes it before returning. It must not issue a setup session.
+    #[cfg(unix)]
+    pub(crate) fn marketplace_oauth_token(
+        &self,
+        code: &str,
+        callback: &str,
+        verifier: &str,
+    ) -> Result<String> {
+        let _permit = self.permit()?;
+        let mut pass = Pass::new(self.transport.as_ref());
+        self.exchange_token(&mut pass, code, callback, verifier)
+            .map(|(token, _)| token)
+    }
+}
+impl GitHubSetupProvider for GitHubWebProvider {
+    fn exchange_code(&self, code: &str, callback: &str, verifier: &str) -> Result<UserCredential> {
+        let _permit = self.permit()?;
+        let mut pass = Pass::new(self.transport.as_ref());
+        let (token, expires) = self.exchange_token(&mut pass, code, callback, verifier)?;
+        let user = pass.get("/user", &token)?;
+        UserCredential::verified(token, id(&user, "id")?, expires)
     }
     fn scoped_sources(
         &self,

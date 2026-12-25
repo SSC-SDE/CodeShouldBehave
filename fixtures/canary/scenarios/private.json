@@ -1,0 +1,8 @@
+{
+  "scenario": "private-scope-denial",
+  "repository": "SSC-SDE/csb-private-canary-denied",
+  "visibility": "private",
+  "pull_request": 105,
+  "expected_admission": "deny-private-before-content-read",
+  "expected_effect": "no private source/body persistence, report, or public readback"
+}

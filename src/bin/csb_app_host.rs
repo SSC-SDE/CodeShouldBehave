@@ -5,8 +5,9 @@ use flowdiff::{
     github_app_setup::{
         AppDispatchConfig, AppDispatcher, AppExecutionQueue, AppOfflineRecovery, AppReceiptSigner,
         AppReportStore, AppRequestBudget, AppSetupHost, AppWebhookInbox, GitHubInstallationBroker,
-        GitHubWebProvider, HttpsReportReadback, PublicationOperatorPolicy, SandboxPrWorker,
-        SandboxPreviewWorker, SetupConfig, app_report_router, router, webhook_router,
+        GitHubWebProvider, HttpsReportReadback, PublicWebhookScope, PublicationOperatorPolicy,
+        SandboxPrWorker, SandboxPreviewWorker, SetupConfig, app_report_router, router,
+        webhook_router,
     },
 };
 use std::{
@@ -66,6 +67,8 @@ fn options() -> Result<BTreeMap<String, String>, ()> {
                 | "--origin"
                 | "--client-secret-file"
                 | "--webhook-secret-file"
+                | "--webhook-installation-id"
+                | "--webhook-repository-id"
                 | "--python"
                 | "--preview-launcher"
                 | "--preview-engine"
@@ -159,6 +162,22 @@ async fn run() -> Result<(), ()> {
         return Err(());
     }
     let app_id = get("--app-id")?.parse().map_err(|_| ())?;
+    let webhook = match (
+        opts.get("--webhook-secret-file"),
+        opts.get("--webhook-installation-id"),
+        opts.get("--webhook-repository-id"),
+    ) {
+        (None, None, None) => None,
+        (Some(path), Some(installation), Some(repository)) => Some((
+            path,
+            PublicWebhookScope::new(
+                installation.parse().map_err(|_| ())?,
+                repository.parse().map_err(|_| ())?,
+            )
+            .map_err(|_| ())?,
+        )),
+        _ => return Err(()),
+    };
     restore_state(&opts, &state, app_id)?;
     if !state.exists() {
         let mut builder = std::fs::DirBuilder::new();
@@ -227,11 +246,12 @@ async fn run() -> Result<(), ()> {
     }
     let mut app = router(Arc::new(host));
     let mut inbox_handle = None;
-    if let Some(path) = opts.get("--webhook-secret-file") {
+    if let Some((path, scope)) = webhook {
         let inbox = AppWebhookInbox::new(
             Storage::open(&state.join("app.sqlite"), &state.join("artifacts")).map_err(|_| ())?,
             app_id,
             secret_file(Path::new(path))?.into_bytes(),
+            scope,
         )
         .map_err(|_| ())?;
         let inbox = Arc::new(inbox);

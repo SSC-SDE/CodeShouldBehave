@@ -34,7 +34,9 @@ DISTRIBUTION = {"Dockerfile", ".dockerignore", "docs/CLI_USAGE.md", "src/bin/csb
                 "templates/csb-ci/README.md", "templates/csb-ci/github-actions.yml",
                 "templates/csb-ci/gitlab-ci.yml", "templates/csb-ci/bitbucket-pipelines.yml",
                 "templates/csb-ci/publish-container.yml"}
-EXACT.update(DISTRIBUTION)
+APP_GUIDES = {"docs/GITHUB_APP_SETUP.md", "docs/MARKETPLACE_FIRST_LAUNCH.md",
+              "docs/marketplace/EXECUTION.md", "docs/marketplace/PRIVACY_AND_COMPLIANCE.md"}
+EXACT.update(DISTRIBUTION, APP_GUIDES)
 SECRET_RULES = {
     "private-key": re.compile(rb"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----"),
     "github-token": re.compile(rb"(?<![A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9]{36,255}|github_pat_[A-Za-z0-9_]{60,255})(?![A-Za-z0-9])"),
@@ -77,7 +79,7 @@ def distribution_files(revision):
         result[path] = (content, int(mode[-3:], 8))
     required = {"Cargo.toml", "Cargo.lock", "LICENSE", "THIRD_PARTY_NOTICES.md", "CONTRIBUTING.md", "SECURITY.md", "docs/PUBLIC_MVP_USAGE.md", "src/workspace.html", "src/workspace.js", "src/public-workspace.js", "scripts/public_ci.py", "scripts/public_site.py", "migrations/0001_foundation.sql", "migrations/0013_lld_defaults.sql", "fixtures/demo/checkout.before.rs", "fixtures/demo/checkout.after.rs", "licenses/native/sources.json", "licenses/javascript/sources.json"}
     required.update({"src/workspace-story.js", "src/review-canvas.css"})
-    required.update(LANDING, DISTRIBUTION)
+    required.update(LANDING, DISTRIBUTION, APP_GUIDES)
     missing = required - result.keys()
     if missing:
         raise ValueError("Release source is incomplete: " + ", ".join(sorted(missing)))

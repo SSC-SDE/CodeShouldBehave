@@ -1418,6 +1418,7 @@ fn inbox(f: &Fixture) -> AppWebhookInbox {
         Storage::open(&f.root.join("state.db"), &f.root.join("artifacts")).unwrap(),
         10,
         vec![9; 32],
+        PublicWebhookScope::new(20, 30).unwrap(),
     )
     .unwrap()
 }
@@ -1432,8 +1433,12 @@ fn signed(value: &serde_json::Value) -> (Vec<u8>, String) {
     );
     (body, signature)
 }
+#[path = "webhook/privacy_tests.rs"]
+mod webhook_privacy;
+
 fn webhook_pr() -> serde_json::Value {
-    serde_json::json!({"action":"opened","installation":{"id":20},"repository":{"id":30},"number":24,"pull_request":{"number":24,"body":"DO_NOT_STORE_PR_BODY","head":{"sha":"a".repeat(40)}}})
+    let repo = serde_json::json!({"id":30, "private":false, "visibility":"public"});
+    serde_json::json!({"action":"opened","installation":{"id":20},"repository":repo,"number":24,"pull_request":{"number":24,"body":"DO_NOT_STORE_PR_BODY","base":{"repo":repo},"head":{"repo":repo,"sha":"a".repeat(40)}}})
 }
 #[test]
 fn webhook_rejects_altered_bytes_and_foreign_owners_before_persistence() {
@@ -1623,7 +1628,7 @@ fn foreign_app_unknown_installation_and_wrong_check_owner_are_rejected() {
         );
     }
     let (body, signature) = signed(
-        &serde_json::json!({"action":"rerequested","installation":{"id":20},"repository":{"id":30},"check_run":{"app":{"id":99}}}),
+        &serde_json::json!({"action":"rerequested","installation":{"id":20},"repository":{"id":30,"private":false},"check_run":{"id":55,"app":{"id":99}}}),
     );
     assert_eq!(
         queue
@@ -1670,6 +1675,7 @@ async fn webhook_http_validates_raw_signature_and_duplicate_headers() {
         let mut b = Request::builder()
             .method("POST")
             .uri("/v1/github-app/webhook")
+            .header("content-type", "application/json")
             .header("x-github-delivery", "00000000-0000-0000-0000-000000000001")
             .header("x-github-event", "pull_request")
             .header("x-hub-signature-256", &signature);

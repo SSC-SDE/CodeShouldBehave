@@ -1,0 +1,14 @@
+{
+  "scenario": "normal",
+  "repository": "SSC-SDE/csb-public-canary",
+  "pull_request": 101,
+  "base": "main",
+  "head": "canary/pr-101-normal",
+  "draft": false,
+  "head_is_fork": false,
+  "expected_admission": "eligible-local-fixture-only",
+  "exact_claim": "order_is_ready(paid, inventory_reserved) is true if and only if both inputs are true",
+  "expected_test": "readiness_requires_payment_and_reserved_inventory",
+  "changed_paths": ["src/lib.rs", "tests/order.rs"],
+  "execution_policy": "base-owned local test only; never execute PR workflows"
+}

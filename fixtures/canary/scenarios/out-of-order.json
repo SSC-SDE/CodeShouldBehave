@@ -1,0 +1,12 @@
+{
+  "scenario": "out-of-order",
+  "repository": "SSC-SDE/csb-public-canary",
+  "pull_request": 104,
+  "base": "main",
+  "head": "canary/pr-104-newer",
+  "draft": false,
+  "head_is_fork": false,
+  "delivery_sequence": ["head-newer", "head-older"],
+  "expected_admission": "newer-only",
+  "expected_effect": "stale event cannot replace current head state or attach an old report"
+}

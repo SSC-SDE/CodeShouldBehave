@@ -40,7 +40,9 @@ pub use scan_worker::{
 pub use scope::{
     InventoryEntry, SavedScope, ScopeDocument, ScopeInput, ScopeInventory, ScopePreview,
 };
-pub use webhook::{AppWebhookInbox, WebhookNotification, WebhookReceipt, webhook_router};
+pub use webhook::{
+    AppWebhookInbox, PublicWebhookScope, WebhookNotification, WebhookReceipt, webhook_router,
+};
 #[cfg(feature = "github-app")]
 mod dispatch;
 #[cfg(feature = "github-app")]
@@ -72,9 +74,13 @@ pub use execution::{
     AnalysisInput, AnalysisLease, AppCheckDelivery, AppExecutionProvider, AppExecutionQueue,
     AppReceiptSigner, SignedAppReceipt,
 };
+#[cfg(all(feature = "github-app", unix))]
+pub(crate) use http::{cookie, set_cookie};
 pub use http::{disabled_router, router};
 #[cfg(feature = "github-app")]
 pub use installation::activation::BrokerActivationProvider;
+#[cfg(all(feature = "github-app", unix))]
+pub(crate) use installation::parse_app_rsa_key;
 #[cfg(feature = "github-app")]
 pub use installation::{
     CurrentPullRequest, GitHubInstallationBroker, InstallationCredential, InstallationSession,
@@ -585,7 +591,7 @@ fn digest(value: &str) -> String {
         .map(|b| format!("{b:02x}"))
         .collect()
 }
-fn valid_secret(s: &str) -> bool {
+pub(crate) fn valid_secret(s: &str) -> bool {
     s.len() == 64
         && s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
@@ -598,7 +604,7 @@ fn slug(s: &str) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
-fn secret() -> Result<String> {
+pub(crate) fn secret() -> Result<String> {
     // Target host is Linux. OS CSPRNG only; no timestamp or pseudo-random fallback.
     let mut bytes = [0u8; 32];
     std::fs::File::open("/dev/urandom")
@@ -607,7 +613,7 @@ fn secret() -> Result<String> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 // RFC 7636 S256: base64url encoding of a SHA-256 digest, without padding.
-fn pkce_challenge(verifier: &str) -> String {
+pub(crate) fn pkce_challenge(verifier: &str) -> String {
     const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let hash = Sha256::digest(verifier.as_bytes());
     let mut encoded = String::with_capacity(43);
@@ -626,7 +632,7 @@ fn pkce_challenge(verifier: &str) -> String {
     }
     encoded
 }
-fn encode(s: &str) -> String {
+pub(crate) fn encode(s: &str) -> String {
     s.bytes()
         .map(|b| {
             if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {

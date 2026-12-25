@@ -1,0 +1,11 @@
+{
+  "scenario": "draft",
+  "repository": "SSC-SDE/csb-public-canary",
+  "pull_request": 102,
+  "base": "main",
+  "head": "canary/pr-102-draft",
+  "draft": true,
+  "head_is_fork": false,
+  "expected_admission": "deny-draft",
+  "expected_effect": "no report promotion or success claim"
+}

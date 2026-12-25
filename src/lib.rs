@@ -20,6 +20,8 @@ mod http;
 mod incremental;
 #[cfg(feature = "server")]
 pub mod lld;
+#[cfg(all(feature = "github-app", unix))]
+pub mod marketplace;
 mod model;
 mod onboarding;
 #[cfg(feature = "server")]

@@ -1,0 +1,11 @@
+{
+  "scenario": "fork",
+  "repository": "SSC-SDE/csb-public-canary",
+  "pull_request": 103,
+  "base": "main",
+  "head": "canary/pr-103-fork",
+  "draft": false,
+  "head_is_fork": true,
+  "expected_admission": "deny-fork",
+  "expected_effect": "do not fetch, checkout, execute, or publish fork contents"
+}

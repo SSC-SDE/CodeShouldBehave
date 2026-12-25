@@ -142,8 +142,17 @@ impl Harness {
         let key = signer();
         let storage =
             || crate::Storage::open(&f.root.join("state.db"), &f.root.join("artifacts")).unwrap();
-        let inbox = Arc::new(AppWebhookInbox::new(storage(), 1, vec![b'x'; 32]).unwrap());
-        let body=serde_json::to_vec(&json!({"action":"opened","installation":{"id":2,"app_id":1},"repository":{"id":3},"number":7,"pull_request":{"number":7}})).unwrap();
+        let inbox = Arc::new(
+            AppWebhookInbox::new(
+                storage(),
+                1,
+                vec![b'x'; 32],
+                PublicWebhookScope::new(2, 3).unwrap(),
+            )
+            .unwrap(),
+        );
+        let repo = json!({"id":3,"private":false});
+        let body=serde_json::to_vec(&json!({"action":"opened","installation":{"id":2,"app_id":1},"repository":repo,"number":7,"pull_request":{"number":7,"base":{"repo":repo},"head":{"repo":repo}}})).unwrap();
         let hkey = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &[b'x'; 32]);
         let sig = ring::hmac::sign(&hkey, &body)
             .as_ref()

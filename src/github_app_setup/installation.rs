@@ -5,6 +5,36 @@ pub(crate) mod discovery;
 mod dispatch_tests;
 mod objects;
 mod status;
+
+pub(crate) fn parse_app_rsa_key(pem: &[u8]) -> Result<RsaKeyPair> {
+    if pem.len() > 16384 {
+        return Err(SetupError::Invalid);
+    }
+    let text = std::str::from_utf8(pem)
+        .map_err(|_| SetupError::Invalid)?
+        .trim();
+    let (label, pkcs8) = if text.starts_with(&format!("-----BEGIN {}-----", "RSA PRIVATE KEY")) {
+        ("RSA PRIVATE KEY", false)
+    } else {
+        ("PRIVATE KEY", true)
+    };
+    let encoded = text
+        .strip_prefix(&format!("-----BEGIN {label}-----"))
+        .and_then(|s| s.strip_suffix(&format!("-----END {label}-----")))
+        .ok_or(SetupError::Invalid)?;
+    let encoded = encoded
+        .bytes()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect::<Vec<_>>();
+    let der = STANDARD.decode(encoded).map_err(|_| SetupError::Invalid)?;
+    if pkcs8 {
+        RsaKeyPair::from_pkcs8(&der)
+    } else {
+        RsaKeyPair::from_der(&der)
+    }
+    .map_err(|_| SetupError::Invalid)
+}
+
 use super::{Result, SetupError, slug};
 use base64::{
     Engine,
@@ -159,33 +189,7 @@ impl GitHubInstallationBroker {
         {
             return Err(SetupError::Invalid);
         }
-        let text = std::str::from_utf8(pem)
-            .map_err(|_| SetupError::Invalid)?
-            .trim();
-        let (label, pkcs8) = if text.starts_with(&format!("-----BEGIN {}-----", "RSA PRIVATE KEY"))
-        {
-            ("RSA PRIVATE KEY", false)
-        } else {
-            ("PRIVATE KEY", true)
-        };
-        let encoded = text
-            .strip_prefix(&format!("-----BEGIN {label}-----"))
-            .and_then(|s| s.strip_suffix(&format!("-----END {label}-----")))
-            .ok_or(SetupError::Invalid)?;
-        let der = STANDARD
-            .decode(
-                encoded
-                    .chars()
-                    .filter(|c| !c.is_ascii_whitespace())
-                    .collect::<String>(),
-            )
-            .map_err(|_| SetupError::Invalid)?;
-        let key = if pkcs8 {
-            RsaKeyPair::from_pkcs8(&der)
-        } else {
-            RsaKeyPair::from_der(&der)
-        }
-        .map_err(|_| SetupError::Invalid)?;
+        let key = parse_app_rsa_key(pem)?;
         let agent = ureq::Agent::new_with_config(
             ureq::Agent::config_builder()
                 .https_only(true)

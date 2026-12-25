@@ -1,0 +1,11 @@
+{
+  "scenario": "revoke-expiry-readback-recovery",
+  "synthetic_cases": [
+    {"case": "installation-revoked", "expected": "deny-next-action; do not treat cached grant as valid"},
+    {"case": "authorization-expired", "expected": "deny-until-new-owner-authorized-session"},
+    {"case": "readback-mismatch", "expected": "do-not-promote; retain prior known-good state"},
+    {"case": "interrupted-promotion", "expected": "stop; require explicit recovery from verified evidence"},
+    {"case": "recovery", "expected": "verify exact current identity, receipt continuity, and live readback before resume"}
+  ],
+  "acceptance_status": "not-run-by-generator"
+}
