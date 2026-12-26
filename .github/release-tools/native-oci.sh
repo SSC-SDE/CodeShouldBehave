@@ -51,7 +51,10 @@ shift
 work=$1; pin=$3; arch=$4; rust=$5; alpine=$6; hostnet=$7; source_epoch=$8
 [[ $(readlink /proc/self/ns/net) != "$hostnet" && $(ip -o link show | wc -l) == 1 && -z $(ip route) ]]
 (cd "$work/context"; sha256sum -c "$work/dist/APK-SHA256SUMS" >/dev/null)
-for kind in builder runtime; do pod isolated load --input "$work/public/$kind.tar" >/dev/null; done
+for kind in builder runtime; do
+  pod isolated load --input "$work/public/$kind.tar" >/dev/null
+  pod isolated image exists "localhost/csb-base:$kind"
+done
 cat > "$work/context/Containerfile" <<'RECIPE'
 FROM localhost/csb-base:builder AS builder
 COPY apk-builder/ /inputs/
@@ -75,7 +78,7 @@ ENTRYPOINT ["csb"]
 CMD ["help"]
 RECIPE
 ref=localhost/csb:v0.2.0-rc.5
-pod isolated build --pull=never --network=none --squash --timestamp "$source_epoch" \
+pod isolated build --pull=false --network=none --squash --timestamp "$source_epoch" \
   --label "org.opencontainers.image.revision=$pin" --label org.opencontainers.image.source=https://github.com/SSC-SDE/CodeShouldBehave \
   --tag "$ref" --file "$work/context/Containerfile" "$work/context"
 [[ $(pod isolated image inspect --format '{{.Architecture}}/{{.Os}}' "$ref") == "$arch/linux" ]]
