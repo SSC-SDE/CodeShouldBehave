@@ -217,6 +217,26 @@ pub(super) fn signer() -> Arc<AppReceiptSigner> {
     )
 }
 #[test]
+fn checks_only_worker_output_omits_scoped_source_text_and_excerpt_routes() {
+    let f = Fixture::checks_only();
+    let bundle = f.bundle();
+    assert!(bundle.manifest.routes.sources.is_empty());
+    assert!(bundle.manifest.routes.file_sources.is_empty());
+    assert!(bundle.manifest.routes.lld_details.is_empty());
+    assert!(bundle.manifest.routes.lld_catalog.is_none());
+    assert!(!bundle.files.values().any(|bytes| {
+        bytes
+            .windows(b"if n > 1 {".len())
+            .any(|v| v == b"if n > 1 {")
+    }));
+    assert!(
+        super::check_summary::review_summary(&bundle)
+            .unwrap()
+            .contains("not runtime-verified")
+    );
+}
+
+#[test]
 fn worker_materializes_only_authorized_exact_objects_and_generates_real_diffs() {
     let f = Fixture::new();
     let bundle = f.bundle();

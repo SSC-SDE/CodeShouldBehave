@@ -8,6 +8,14 @@ const ROWS: usize = 5;
 
 pub(super) fn review_summary(bundle: &PublicBundle) -> Result<String> {
     bundle.validate().map_err(|_| SetupError::Invalid)?;
+    let routes = &bundle.manifest.routes;
+    if !routes.sources.is_empty()
+        || !routes.file_sources.is_empty()
+        || !routes.lld_details.is_empty()
+        || routes.lld_catalog.is_some()
+    {
+        return Err(SetupError::Denied);
+    }
     let path = bundle
         .manifest
         .routes

@@ -186,5 +186,15 @@ pub fn export_public_report(
     policy: &PublicPolicy,
     expected: &ExpectedComparison,
 ) -> Result<PublicBundle, String> {
-    project::export(artifact, policy, expected)
+    project::export(artifact, policy, expected, true)
+}
+
+/// Internal App transport: keep static design/story observations without excerpts.
+#[cfg(feature = "github-app")]
+pub(crate) fn export_check_projection(
+    artifact: &Value,
+    policy: &PublicPolicy,
+    expected: &ExpectedComparison,
+) -> Result<PublicBundle, String> {
+    project::export(artifact, policy, expected, false)
 }

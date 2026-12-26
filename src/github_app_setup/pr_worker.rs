@@ -1,7 +1,8 @@
 //! Exact, credential-free Git object protocol for the networkless PR worker.
 use super::{AnalysisInput, Result, SetupError};
 use crate::public_report::{
-    ExpectedComparison, PublicBundle, PublicManifest, PublicPolicy, export_public_report,
+    ExpectedComparison, PublicBundle, PublicManifest, PublicPolicy, export_check_projection,
+    export_public_report,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
@@ -387,7 +388,14 @@ pub fn analyze_pr_objects(request: &PrWorkerRequest, root: &Path) -> Result<PrWo
             .and_then(|review| review.workspace_json())
             .map_err(|_| SetupError::Invalid)?;
         let value = serde_json::from_slice(&private).map_err(|_| SetupError::Invalid)?;
-        let bundle = export_public_report(
+        // In this App worker, a zero-detail policy is bound to Check-only
+        // consent. Never send source excerpt routes through the worker pipe.
+        let project = if request.policy.max_details == 0 {
+            export_check_projection
+        } else {
+            export_public_report
+        };
+        let bundle = project(
             &value,
             &request.policy,
             &ExpectedComparison {

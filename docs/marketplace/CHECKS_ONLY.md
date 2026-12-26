@@ -26,6 +26,18 @@ The target bound to consent and activation is `https://github.com`. The activati
 
 After consent and signed canary authorization, switch to `--dispatch-mode consented`. Polling discovers public same-repository PRs (not an immediate webhook). PR, comparison, tree and object reads are anonymous in this profile, so a change to private visibility cannot be bypassed with App or OAuth credentials. Anonymous GitHub rate limits are shared by IP; qualify the synthetic workload without bypassing them. Exact repository-scoped installation credentials are still checked and required to write Checks. Do not represent a neutral Check as approval or a security verdict.
 
+## Seller draft copy
+
+Keep the existing **Free ($0), no trial** plan. Do not create a second plan. The older public-report copy is historical; do not paste it into the listing.
+
+- **Name:** CodeShouldBehave.
+- **Short description:** Advisory architecture review for Rust pull requests, directly in GitHub Checks.
+- **Features:** Compare architecture before and after a PR; see added, removed and modified components and dependency changes. Review possible changes in control flow and compatibility against bounded static evidence. A neutral Check is not merge approval, a runtime test or a security verdict.
+- **Onboarding:** Install on a supported public repository you administer. Select the paths to review, confirm the proposed architecture and authorize GitHub Check output. Check the PR’s **Checks** tab after polling processes an eligible PR. Forks, draft PRs and private repositories are not supported by the canary.
+- **Support:** [GitHub Issues](https://github.com/SSC-SDE/CodeShouldBehave/issues) for non-sensitive examples. For vulnerabilities, use the [security policy](https://github.com/SSC-SDE/CodeShouldBehave/security/policy), not a public issue.
+- **Privacy disclosure:** The isolated worker handles relevant committed content and exact Git revisions temporarily. CodeShouldBehave does not retain source archives, diffs, snapshots, excerpts or review reports. GitHub stores Check results. CodeShouldBehave retains scoped operational and entitlement records, kept separate from repository permissions. Before publishing, add the actual operator contact, subprocessors, operational-data and backup timelines, and verified deletion procedures; do not present this draft as a live policy.
+- **Submit only after:** Publish verified onboarding and privacy URLs, capture the actual Check with a synthetic PR, qualify OAuth and the signed Marketplace purchase/cancellation receiver, and confirm service availability complies with the Marketplace rule against preview/invite-only listings. The one-repository canary alone is not that availability evidence.
+
 ## Data retention and rollback
 
 - Source and PR analysis output: RAM/pipes and worker tmpfs only; never a public or private Casebook, artifact store, or outbox. The setup preview lives in a bounded, expiring in-memory cache. Durable state is limited to OAuth replay protection, approved scope and component decisions without source evidence, installation/consent revisions, cursors, budgets, job and Check identity. GitHub retains the advisory result in the repository.

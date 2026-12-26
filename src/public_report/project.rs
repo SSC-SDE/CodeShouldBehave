@@ -435,6 +435,7 @@ pub(super) fn export(
     artifact: &Value,
     policy: &PublicPolicy,
     expected: &ExpectedComparison,
+    include_lld: bool,
 ) -> Result<PublicBundle, String> {
     let started = Instant::now();
     let paths = policy.validate()?;
@@ -628,7 +629,7 @@ pub(super) fn export(
         markdown.push_str(&bmd);
         markdown.push_str("\n\n");
         markdown.push_str(&amd);
-        if artifact.get("lld").is_some_and(|v| !v.is_null()) {
+        if include_lld && artifact.get("lld").is_some_and(|v| !v.is_null()) {
             let mut lld: LldReview = serde_json::from_value(artifact["lld"].clone())
                 .map_err(|_| "Invalid immutable LLD input")?;
             for (snapshot, parent) in [(&lld.baseline, &before), (&lld.proposal, &after)] {
@@ -902,7 +903,7 @@ pub(super) fn export(
             ));
             builder.add("lld/catalog.json",&json!({"baseline":public_catalog(&lld.baseline.catalog,&published)? ,"proposal":public_catalog(&lld.proposal.catalog,&published)? ,"entries":catalog_pairs,"delta":aggregate_delta}))?;
             builder.routes.lld_catalog = Some("lld/catalog.json".into());
-        } else {
+        } else if include_lld {
             builder.gaps.insert(
                 "LLD immutable inputs unavailable; no static details or source can be generated"
                     .into(),
@@ -944,7 +945,13 @@ pub(super) fn export(
         let story = super::story::project(artifact, selected, &public, policy, &paths)?;
         let summary = string(&story, "check_summary")?;
         builder.add(super::story::FILE, &story)?;
-        markdown.insert_str(0, &format!("# Architectural Storyboard\n\n{summary}\n\n{}\n\n", story["limit"].as_str().unwrap_or_default()));
+        markdown.insert_str(
+            0,
+            &format!(
+                "# Architectural Storyboard\n\n{summary}\n\n{}\n\n",
+                story["limit"].as_str().unwrap_or_default()
+            ),
+        );
     }
     builder.add("artifact.json", &public)?;
     builder.routes.artifact = "artifact.json".into();
