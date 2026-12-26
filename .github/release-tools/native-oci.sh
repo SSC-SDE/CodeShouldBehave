@@ -16,11 +16,12 @@ if [[ ${1:-} != --offline ]]; then
   cp LICENSE THIRD_PARTY_NOTICES.md "$work/dist/"
   for kind in builder runtime; do
     case "$kind" in
-      builder) upstream="docker.io/library/rust@$rust"; packages=(build-base git) ;;
-      runtime) upstream="docker.io/library/alpine@$alpine"; packages=(git ca-certificates) ;;
+      builder) upstream="docker.io/library/rust@$rust"; alpine_branch=3.21; packages=(build-base git) ;;
+      runtime) upstream="docker.io/library/alpine@$alpine"; alpine_branch=3.25; packages=(git ca-certificates) ;;
     esac
     local_ref="localhost/csb-base:$kind"
     mkdir -p "$work/context/apk-$kind"
+    chmod 0777 "$work/context/apk-$kind"
     printf '%s\n' '{}' > "$work/public/registry-auth.json"
     sudo -n /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME="$work/home" \
       podman --root "$work/acquire" --runroot "$work/acquire-run" --storage-driver vfs --events-backend file \
@@ -31,7 +32,8 @@ if [[ ${1:-} != --offline ]]; then
     run_acquire tag "$upstream" "$local_ref"
     run_acquire run --rm --pull=never --cap-drop=all --security-opt=no-new-privileges \
       --volume "$work/context/apk-$kind:/inputs:rw" --entrypoint /bin/sh "$local_ref" \
-      -ec 'apk fetch --recursive --output /inputs "$@"; apk verify /inputs/*.apk' _ "${packages[@]}"
+      -ec 'printf "https://dl-cdn.alpinelinux.org/alpine/v%s/main\n" "$1" >/tmp/csb-repositories; shift; apk --repositories-file /tmp/csb-repositories update; apk --repositories-file /tmp/csb-repositories fetch --recursive --output /inputs "$@"; apk verify /inputs/*.apk' \
+      _ "$alpine_branch" "${packages[@]}"
     run_acquire save --format docker-archive --output "$work/public/$kind.tar" "$local_ref"
   done
   export CARGO_HOME="$work/cargo"

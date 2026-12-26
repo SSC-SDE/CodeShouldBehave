@@ -18,12 +18,12 @@ jobs:
             arch: amd64
             machine: x86_64
             rust: sha256:77b6339cdb0832ad483e0d6389c4c6df605568e9c2f1a14fe76dd3b3cd3cd023
-            alpine: sha256:2d8a11041a92082ba21e364dec73559ce44f1de69b60fa68315f6d3774e59117
+            alpine: sha256:4982316723c1242097cdb63f1362899011d8f95168da8a619a774453b7d9e1c1
           - runner: ubuntu-22.04-arm
             arch: arm64
             machine: aarch64
             rust: sha256:c46257a5086c247e6cf7f47f0b1bfd6829b0487f60ba421e09dc869a1cf8854e
-            alpine: sha256:e77b401c86e6d0651b12ca45dea812bdf6ffca3b6e16662b7c116180e56ec9f7
+            alpine: sha256:b5ac4df5e99669dffdfe70f57cf3002dc86c84de66424814811c8c035428ed4a
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 16
     permissions:
