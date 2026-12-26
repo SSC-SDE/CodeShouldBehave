@@ -1,0 +1,60 @@
+name: RC5 isolated A2 browser acceptance
+on:
+  push:
+    branches: [qa/rc5-browser-202612]
+permissions:
+  contents: read
+concurrency:
+  group: rc5-browser-202612
+  cancel-in-progress: false
+jobs:
+  synthetic-a2:
+    if: github.repository == 'SSC-SDE/CodeShouldBehave' && github.ref == 'refs/heads/qa/rc5-browser-202612' && !github.event.repository.private
+    runs-on: ubuntu-22.04
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Acquire the pinned public driver and verify synthetic site input
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/csb-a2"
+          mkdir -p "$work"/{driver,site,out,home}
+          curl -q -fsS --proto '=https' --max-time 20 'https://registry.npmjs.org/playwright-core/-/playwright-core-1.58.2.tgz' -o "$work/driver/driver.tgz"
+          digest=$(openssl dgst -sha512 -binary "$work/driver/driver.tgz" | openssl base64 -A)
+          [[ "$digest" == 'yZkEtftgwS8CsfYo7nm0KE8jsvm6i/PTgVtB8DL726wNf6H2IMsDuxCpJj59KDaxCtSnrWan2AeDqM7JBaultg==' ]]
+          tar -xzf "$work/driver/driver.tgz" -C "$work/driver" --no-same-owner --no-same-permissions
+          printf '%s  %s\n' 5982edcc16d073b9b82c74de24ca4125a76e22ad5febcd259380d808a13e6e62 a2-fixture.tar.gz | sha256sum -c -
+          tar -xzf a2-fixture.tar.gz -C "$work/site" --no-same-owner --no-same-permissions
+      - name: Run actual sandboxed desktop and mobile Chromium without external egress
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/csb-a2"
+          node=$(command -v node)
+          test -x /opt/google/chrome/google-chrome
+          hostns=$(readlink /proc/self/ns/net)
+          sudo -n unshare --net -- /bin/bash -euc '
+            ip link set lo up
+            test "$(readlink /proc/self/ns/net)" != "$1"
+            test "$(ip -o link show | wc -l)" -eq 1
+            test -z "$(ip route)"
+            shift
+            exec "$@"
+          ' _ "$hostns" /usr/bin/setpriv --reuid="$(id -u)" --regid="$(id -g)" --clear-groups \
+            /usr/bin/env -i HOME="$work/home" PATH=/usr/bin:/bin TMPDIR="$work/home" \
+            "$node" "$GITHUB_WORKSPACE/.github/release-tools/a2-browser.cjs" "$work/driver/package" "$work/site" "$work/out"
+      - name: Emit verified acceptance receipts without Actions artifacts or cache storage
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/csb-a2"
+          cd "$work/out"
+          test -s acceptance.json
+          tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -cf - acceptance.json landing-1440.png landing-390.png overview-1440.png overview-390.png | gzip -n > "$work/visuals.tar.gz"
+          [[ $(stat -c %s "$work/visuals.tar.gz") -le 4194304 ]]
+          printf 'CSB_VISUALS_SHA256 %s\n' "$(sha256sum "$work/visuals.tar.gz" | cut -d ' ' -f1)"
+          base64 -w 1536 "$work/visuals.tar.gz" | sed 's/^/CSB_VISUALS_CHUNK /'
+          printf '\nCSB_VISUALS_END\n'
