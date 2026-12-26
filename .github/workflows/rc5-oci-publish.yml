@@ -1,0 +1,34 @@
+name: Promote qualified RC5 OCI index
+on:
+  push:
+    branches: [qa/rc5-oci-publish-202612]
+permissions:
+  contents: read
+concurrency:
+  group: csb-immutable-v0.2.0-rc.5
+  cancel-in-progress: false
+jobs:
+  promote:
+    if: github.repository == 'SSC-SDE/CodeShouldBehave' && github.ref == 'refs/heads/qa/rc5-oci-publish-202612' && !github.event.repository.private
+    runs-on: ubuntu-22.04
+    timeout-minutes: 8
+    environment: csb-release
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - id: push
+        name: Verify approved platform attestations, publish only RC5, and pull back every blob
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/release-tools/promote-oci.sh "$RUNNER_TEMP/csb-promote"
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-name: ghcr.io/ssc-sde/csb
+          subject-digest: ${{ steps.push.outputs.digest }}
