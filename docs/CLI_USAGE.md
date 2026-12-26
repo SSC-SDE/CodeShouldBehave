@@ -18,7 +18,13 @@ It is deliberately narrow:
 
 ## Install
 
-Container:
+For automatic summaries on public, same-repository Rust pull requests, use the
+[GitHub Marketplace Action](https://github.com/marketplace/actions/codeshouldbehave-architecture-review).
+It does not publish the interactive CLI report. For local use, see the
+[published RC5 Linux downloads and checksums](https://github.com/SSC-SDE/CodeShouldBehave/releases/tag/v0.2.0-rc.5)
+and the [RC5 container](https://github.com/SSC-SDE/CodeShouldBehave/pkgs/container/csb).
+
+Container for the legacy source profile documented below:
 
 ```sh
 docker pull ghcr.io/ssc-sde/csb:v0.6.0

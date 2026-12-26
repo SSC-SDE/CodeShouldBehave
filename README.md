@@ -1,71 +1,53 @@
 # CodeShouldBehave
 
-[![GitHub Marketplace](https://img.shields.io/badge/GitHub%20Marketplace-Listed-6f42c1?logo=github)](https://github.com/marketplace/actions/codeshouldbehave-review)
+[![GitHub Marketplace](https://img.shields.io/badge/GitHub%20Marketplace-Architecture%20Review-6f42c1?logo=github)](https://github.com/marketplace/actions/codeshouldbehave-architecture-review)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 Review how a pull request changes a Rust workspace's architecture and local
 behavior. CodeShouldBehave produces a deterministic, hash-verified HLD/LLD
 report with exact baseline/proposal source, without executing reviewed code.
 
-## Add to GitHub in one step
+## Review pull requests in GitHub
+
+[CodeShouldBehave Architecture Review](https://github.com/marketplace/actions/codeshouldbehave-architecture-review)
+is the experimental **Checks-only** Marketplace Action. Create
+`.github/workflows/architecture-review.yml` in a public GitHub.com repository:
 
 ```yaml
-permissions:
-  contents: read
-  pull-requests: write
-  pages: write
-  id-token: write
-
+name: Architecture review
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+permissions: {}
+concurrency:
+  group: csb-${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
 jobs:
   review:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
     steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - uses: SSC-SDE/CodeShouldBehave@v1
-        with:
-          design: auto
-          pages: true
+      - uses: SSC-SDE/CodeShouldBehave-Action@ba32727b6a311d99e41972381a73e8fa8a0496c6 # v0.1.0
 ```
 
-Enable Pages once for the one-click report: **Settings → Pages → Build and
-deployment → Source: GitHub Actions**. The action then publishes the interactive
-report and links it at the top of the PR comment. If Pages is unavailable, the
-comment links the workflow artifact instead.
+Open the PR's **Checks** tab, select the workflow, and open **Summary**. The
+Action compares the exact base and head, and shows before/after components,
+dependency candidates, inferred behaviour and analysis gaps. It needs no
+checkout, repository secrets, write permissions, Pages setup, or hosted backend.
+Linux AMD64 and ARM64 were verified. The initial Action supports public,
+same-repository Rust PRs; forks and private repositories are skipped. Findings
+are advisory, not verified runtime behaviour; processing failures fail the job.
 
-`v1` is a convenience tag that tracks compatible action releases. For an
-immutable production pin, use the current v1 commit instead:
+[Action release](https://github.com/SSC-SDE/CodeShouldBehave-Action/releases/tag/v0.1.0) ·
+[Example review screenshot](https://github.com/SSC-SDE/CodeShouldBehave-Action/releases/download/v0.1.0/csb-marketplace-action-review.png) ·
+[RC5 Linux CLI](https://github.com/SSC-SDE/CodeShouldBehave/releases/tag/v0.2.0-rc.5) ·
+[RC5 container](https://github.com/SSC-SDE/CodeShouldBehave/pkgs/container/csb) ·
+[Synthetic A2 demo](https://ssc-sde.github.io/csb-a2-demo/)
 
-```yaml
-- uses: SSC-SDE/CodeShouldBehave@702f8f3a78333be1acc37eb06b103c95fc5e8d25
-```
-
-The exact action release is also available as `@v0.7.0`.
-
-The action:
-
-- runs a pinned, verified image digest;
-- publishes the interactive HLD/LLD/source report to Pages when enabled;
-- rechecks every report hash with `csb verify`;
-- posts or updates one pull-request summary comment;
-- uploads the interactive report as a 30-day artifact;
-- reports `coverage` as `complete`, `incomplete` or `failed`. Set
-  `fail-on-incomplete: true` to block the job when coverage is incomplete.
-
-[View a real report](https://ssc-sde.github.io/CodeShouldBehave/) ·
-[Marketplace listing](https://github.com/marketplace/actions/codeshouldbehave-review) ·
-[Template demo](https://github.com/SSC-SDE/csb-demo) ·
-[Case studies](docs/CASE_STUDIES.md) ·
-[CLI and container](docs/CLI_USAGE.md) ·
-[CI templates](templates/csb-ci/)
-
-Supported today: Rust-first Cargo workspaces on Linux GitHub runners, or any
-Docker-capable CI with the pinned container. The deterministic review needs no
-token, App install, telemetry or network access; the runner still pulls the
-pinned image. HLD/LLD boundaries are provisional and analysis is bounded.
-Unsupported files, deferred detail and incomplete coverage are labeled, never
-hidden. This is an advisory review, not a merge approval or runtime proof.
+The [legacy report-publishing Action](https://github.com/marketplace/actions/codeshouldbehave-review)
+remains available for existing workflows. It is a separate integration that can
+publish source excerpts, comments and artifacts; do not use its Pages or
+write-permission setup with the Checks-only Action.
 
 **Open source · MIT · experimental.** Created by Shankhya Subhra Chatterjee,
 with contributor attribution retained in [LICENSE](LICENSE). Development,
@@ -88,9 +70,10 @@ See [release evidence](docs/RELEASE_STATUS.md).
 
 | Installation | Status | Maintainer setup | Reviewer entry |
 | --- | --- | --- | --- |
-| Local CLI + container | Available now for any Git repository | Run `csb review` on an exact commit pair; no token, network or App | `csb serve` → self-contained review site |
-| Repository Actions + Pages | Working on this repository; available for reviewed public-repo setup | Confirm paths/components, prepare pinned config/workflows, configure Pages and budget controls, approve activation | Architecture check → Open CodeShouldBehave report → Focus |
-| GitHub App install-and-confirm | In development; not available for installation yet | Target: install App, choose repo, preview/confirm scope in browser | Automatic App check → Focus |
+| Local CLI + container | Available | Run `csb review` on an exact commit pair; no token, network or App | `csb serve` → self-contained review site |
+| Marketplace Action | Available experimentally for public same-repo Rust PRs | Add the pinned workflow above | PR Checks → workflow Summary |
+| Legacy Actions + Pages | Existing opted-in public profile | Requires approved scope, publisher and budget controls | Architecture check → Open CodeShouldBehave report → Focus |
+| Hosted GitHub App | Deferred; installing it does not activate reviews | Not offered | Not offered |
 
 Cloning the project or installing the registered App alone does not currently
 activate checks in another repository. The [App onboarding plan](docs/GITHUB_APP_ONBOARDING_PLAN.md)
@@ -201,11 +184,10 @@ The planned App route moves this work into the service. It needs a real backend
 and isolated workers; free static hosting alone cannot provide it. No hosted
 App service or new spending is activated by this implementation.
 
-Other delivery modes are proposed in
-[Integration avenues beyond the GitHub App](docs/INTEGRATION_AVENUES.md):
-a stable local CLI, a container usable by any CI provider, GitHub/GitLab adapters
-without an App install, and a self-hosted single-tenant service. None is shipped
-yet; the CLI is the recommended first step.
+For a summary without public report hosting, use the Marketplace Action above.
+To inspect exact source and evidence yourself, use the local CLI. Other
+historical delivery proposals are recorded in
+[Integration avenues beyond the GitHub App](docs/INTEGRATION_AVENUES.md).
 
 GitHub Actions produces this profile's check. It does not impersonate the
 registered CodeShouldBehave GitHub App. A complete check is advisory and does
