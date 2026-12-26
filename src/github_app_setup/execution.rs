@@ -420,36 +420,7 @@ impl AppExecutionQueue {
         let grant = current_grant(&tx, &lease.input)?;
         recheck(&lease.input, provider)?;
         let m = &bundle.manifest;
-        let artifact: Value = serde_json::from_slice(
-            bundle
-                .files
-                .get(&m.routes.artifact)
-                .ok_or(SetupError::Invalid)?,
-        )
-        .map_err(|_| SetupError::Invalid)?;
-        if artifact["scope_manifest"]["include"] != json!(grant.policy.include)
-            || artifact["scope_manifest"]["exclude"] != json!(grant.policy.exclude)
-        {
-            return Err(SetupError::Denied);
-        }
-        if m.repository != grant.policy.repository
-            || origin != grant.origin
-            || m.pr_number != lease.input.comparison.number as u64
-            || m.selected_baseline != lease.input.comparison.selected_base
-            || m.baseline != lease.input.comparison.merge_base
-            || m.proposal != lease.input.comparison.head
-            || m.policy_digest != grant.policy.digest().map_err(|_| SetupError::Invalid)?
-            || m.engine != *engine
-            || sha256(&canonical_json(engine).map_err(|_| SetupError::Invalid)?)
-                != lease.input.engine_metadata_digest
-            || m.scope_version
-                != format!(
-                    "public-scope-{}",
-                    sha256(lease.input.scope_version().as_bytes())
-                )
-        {
-            return Err(SetupError::Conflict);
-        }
+        verify_worker_binding(&lease.input, &grant, bundle, engine, origin)?;
         // Separate cookie-free HTTPS origin, without credentials, query or path.
         super::SetupConfig::new(self.app_id, "receipt".into(), origin.to_owned())?;
         let previous: Option<String> = tx
@@ -592,6 +563,43 @@ impl AppExecutionQueue {
         let payload = completed_check_payload(id, &signed);
         self.send_check(id, input, &payload, true, provider, writer)
     }
+}
+
+fn verify_worker_binding(
+    input: &AnalysisInput,
+    grant: &Grant,
+    bundle: &PublicBundle,
+    engine: &Value,
+    origin: &str,
+) -> Result<()> {
+    let m = &bundle.manifest;
+    let artifact: Value = serde_json::from_slice(
+        bundle
+            .files
+            .get(&m.routes.artifact)
+            .ok_or(SetupError::Invalid)?,
+    )
+    .map_err(|_| SetupError::Invalid)?;
+    if artifact["scope_manifest"]["include"] != json!(grant.policy.include)
+        || artifact["scope_manifest"]["exclude"] != json!(grant.policy.exclude)
+    {
+        return Err(SetupError::Denied);
+    }
+    if m.repository != grant.policy.repository
+        || origin != grant.origin
+        || m.pr_number != input.comparison.number as u64
+        || m.selected_baseline != input.comparison.selected_base
+        || m.baseline != input.comparison.merge_base
+        || m.proposal != input.comparison.head
+        || m.policy_digest != grant.policy.digest().map_err(|_| SetupError::Invalid)?
+        || m.engine != *engine
+        || sha256(&canonical_json(engine).map_err(|_| SetupError::Invalid)?)
+            != input.engine_metadata_digest
+        || m.scope_version != format!("public-scope-{}", sha256(input.scope_version().as_bytes()))
+    {
+        return Err(SetupError::Conflict);
+    }
+    Ok(())
 }
 
 fn completed_check_payload(id: &str, signed: &SignedAppReceipt) -> Value {

@@ -63,6 +63,19 @@ impl InstallationSession<'_> {
         {
             return Err(SetupError::Conflict);
         }
+        // A worker can die after GitHub commits the final update but before
+        // SQLite commits the lease. Never overwrite that advisory with retries
+        // or failure, and accept a final retry only after exact readback.
+        if self.broker.repository_boundary.is_some()
+            && current["status"] == "completed"
+            && current["conclusion"] == "neutral"
+            && current["output"]["title"] == super::super::dispatch::CHECKS_ONLY_TITLE
+        {
+            if payload["details_url"].is_null() {
+                return Ok(check_id);
+            }
+            return check_matches(&current, payload, self.broker.app_id);
+        }
         // GitHub's PATCH schema cannot change the immutable head SHA.
         let mut patch = payload.clone();
         patch

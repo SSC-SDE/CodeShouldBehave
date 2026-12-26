@@ -139,22 +139,26 @@
   for(const id of ['discard-architecture','architecture-back'])$(id).addEventListener('click',()=>{clearArchitecture();hidden('complete',false);});
 
   function clearPublication(){publication=null;hidden('publication',true);hidden('publication-review',true);$('publication-details').replaceChildren();$('publication-status').textContent='';for(const id of ['publication-analysis','publication-source','publication-checks'])$(id).checked=false;$('publication-confirm').disabled=true;}
-  function syncPublication(){$('publication-confirm').disabled=busy||!publication||!['publication-analysis','publication-source','publication-checks'].every(id=>$(id).checked);}
+  function checkOnly(){return publication?.document.retention_days===0;}
+  function acknowledged(){return ['publication-analysis','publication-checks'].every(id=>$(id).checked)&&(checkOnly()||$('publication-source').checked);}
+  function syncPublication(){$('publication-confirm').disabled=busy||!publication||!acknowledged();}
   for(const id of ['publication-analysis','publication-source','publication-checks'])$(id).addEventListener('change',syncPublication);
   $('publication-preview').addEventListener('click',()=>run(async()=>{
     publication=await api('publication/preview',identity());const d=publication.document;
+    $('publication-source').closest('label').hidden=checkOnly();
+    $('publication-checks-copy').textContent=checkOnly()?'Publish bounded advisory findings only to the repository’s GitHub Checks.':'Allow advisory GitHub checks linking to these reports.';
     $('publication-details').replaceChildren();
     for(const [label,value] of [['Repository',`${selected.owner}/${selected.name}`],['Scope',`Revision ${d.scope_revision} · ${d.scope_commit}`],['Include',d.policy.include.join(', ')],['Exclude',d.policy.exclude.join(', ')||'None'],['Public destination',d.operator.report_origin],['Engine SHA-256',d.operator.engine_digest],['Visibility',d.source_visibility],['Retention',`${d.retention_days} days`],['Limits',`${d.limits.unique_blobs} unique blobs · ${d.limits.job_rest_reservations} reserved REST calls per comparison · ${d.limits.installation_daily_rest_reservations} per installation/day`],['Valid until',new Date(d.expires_at*1000).toLocaleTimeString()],['Activation','Off; separate operator approval required']]){const dt=document.createElement('dt'),dd=document.createElement('dd');dt.textContent=label;dd.textContent=value;$('publication-details').append(dt,dd);}
     for(const id of ['publication-analysis','publication-source','publication-checks'])$(id).checked=false;
-    hidden('publication-review',false);$('publication-analysis').focus();$('publication-status').textContent='Review all three permissions. Nothing is enabled.';
+    hidden('publication-review',false);$('publication-analysis').focus();$('publication-status').textContent='Review the permissions. Nothing is enabled.';
   }));
   $('publication-confirm').addEventListener('click',()=>run(async()=>{
-    if(!publication||!['publication-analysis','publication-source','publication-checks'].every(id=>$(id).checked))return;
-    const value=await api('publication/confirm',{...identity(),expected_revision:publication.document.expected_revision,expires_at:publication.document.expires_at,document_digest:publication.document_digest,allow_automatic_analysis:true,allow_public_source:true,allow_checks:true});
+    if(!publication||!acknowledged())return;
+    const value=await api('publication/confirm',{...identity(),expected_revision:publication.document.expected_revision,expires_at:publication.document.expires_at,document_digest:publication.document_digest,allow_automatic_analysis:true,allow_public_source:!checkOnly(),allow_checks:true});
     publication=null;hidden('publication-review',true);$('publication-status').textContent=`Consent revision ${value.consent_revision} saved. Checks remain off pending operator activation.`;
   }));
   $('publication-revoke').addEventListener('click',()=>run(async()=>{
-    await api('publication/revoke',identity());publication=null;hidden('publication-review',true);$('publication-status').textContent='Consent revoked. Jobs cancelled and existing reports withdrawn. Checks remain off.';
+    await api('publication/revoke',identity());publication=null;hidden('publication-review',true);$('publication-status').textContent='Consent revoked. Pending jobs cancelled. Existing GitHub Checks follow GitHub retention.';
   }));
   run(connect);
 })();

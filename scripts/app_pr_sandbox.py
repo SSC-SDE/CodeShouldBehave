@@ -16,7 +16,7 @@ OUTPUT_LIMIT = 16 * 1024 * 1024
 def command(engine: Path):
     if sys.platform != 'linux' or not shutil.which('bwrap') or not shutil.which('prlimit'):
         raise ValueError('Networkless Linux pr-analysis worker unavailable')
-    return ['prlimit', '--as=1073741824', '--cpu=60', '--fsize=67108864', '--nofile=64',
+    return ['prlimit', '--as=1073741824', '--cpu=60', '--fsize=67108864', '--nofile=64', '--core=0',
             '--', 'bwrap', '--unshare-all', '--new-session', '--die-with-parent', '--clearenv',
             '--ro-bind', '/usr', '/usr', '--ro-bind-try', '/lib', '/lib',
             '--ro-bind-try', '/lib64', '/lib64', '--proc', '/proc', '--dev', '/dev',
@@ -40,7 +40,9 @@ def run(engine: Path, expected: str, data: bytes):
         pinned.write_bytes(binary)
         pinned.chmod(0o500)
         invocation = command(pinned)
-        with (root / 'out').open('w+b') as output:
+        # An anonymous RAM descriptor survives only while the launcher/child
+        # holds it. A hard kill cannot strand excerpts in the host directory.
+        with os.fdopen(os.memfd_create('csb-pr-output', os.MFD_CLOEXEC), 'w+b') as output:
             result = subprocess.run(invocation, input=data, stdout=output, stderr=subprocess.DEVNULL,
                                     timeout=90, env={'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'}, check=False)
             if result.returncode != 0 or output.tell() > OUTPUT_LIMIT:

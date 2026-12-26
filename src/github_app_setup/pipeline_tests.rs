@@ -10,6 +10,12 @@ pub(super) struct Fixture {
 }
 impl Fixture {
     pub fn new() -> Self {
+        Self::with_destination("https://reports.example.test")
+    }
+    pub fn checks_only() -> Self {
+        Self::with_destination(CHECKS_ONLY_ORIGIN)
+    }
+    fn with_destination(origin: &str) -> Self {
         let root = std::env::temp_dir().join(format!("csb-pr-pipeline-{}", secret().unwrap()));
         std::fs::create_dir(&root).unwrap();
         let root = std::fs::canonicalize(root).unwrap();
@@ -75,7 +81,7 @@ impl Fixture {
             .unwrap()
             .trim()
             .to_owned();
-        let policy:PublicPolicy=serde_json::from_value(json!({"schema_version":"csb-public-policy-v1","repository":{"id":3,"owner":"fixture","name":"app"},"public":true,"publication_consent":true,"include":["."],"exclude":["private"],"baseline_mode":"merge_base","max_details":100})).unwrap();
+        let policy:PublicPolicy=serde_json::from_value(json!({"schema_version":"csb-public-policy-v1","repository":{"id":3,"owner":"fixture","name":"app"},"public":true,"publication_consent":true,"include":["."],"exclude":["private"],"baseline_mode":"merge_base","max_details":if origin == CHECKS_ONLY_ORIGIN {0} else {100}})).unwrap();
         let mut input = AnalysisInput {
             schema: "csb-app-analysis-v1".into(),
             app_id: 1,
@@ -109,7 +115,7 @@ impl Fixture {
             decision: crate::ComponentDecision::Confirmed,
         };
         let context = json!({"version":"csb-accepted-context-v1","usable":true,"sensitive_paths_excluded":true,"repository":{"security_domain":"github-app-2","provider":"github","owner":"fixture","name":"app"},"confirmation":{"input_fingerprint":"a".repeat(64),"proposal_fingerprint":"b".repeat(64)},"commit":base,"session_id":"fixture-context","session_revision":1,"input_fingerprint":"a".repeat(64),"proposal_fingerprint":"b".repeat(64),"components":[component],"providers":[],"integrations":[],"gaps":[],"contexts":[]});
-        let consent = execution::fixture_consent_document(
+        let mut consent = execution::fixture_consent_document(
             2,
             &input.comparison.merge_base,
             &policy,
@@ -117,6 +123,7 @@ impl Fixture {
             &input.engine_digest,
             &input.engine_metadata_digest,
         );
+        consent["operator"]["report_origin"] = json!(origin);
         input.consent_digest = sha256(&canonical_json(&consent).unwrap());
         let mut objects = BTreeMap::new();
         for commit in [&base, &head] {
@@ -162,7 +169,7 @@ impl Fixture {
         storage.connection.execute("INSERT INTO app_setup_repositories(app_id,installation_id,repository_id,owner,name,selected_by_user_id,selected_at_s) VALUES(1,2,3,'fixture','app',4,1)",[]).unwrap();
         storage.connection.execute("INSERT INTO app_setup_scopes(app_id,installation_id,repository_id,revision,actor_id,confirmed_at_s,document) VALUES(1,2,3,1,4,1,?1)",[document.to_string()]).unwrap();
         storage.connection.execute("INSERT INTO app_architecture_acceptances(app_id,installation_id,repository_id,scope_revision,actor_id,accepted_at_s,context) VALUES(1,2,3,1,4,1,?1)",[self.request.context.to_string()]).unwrap();
-        let consent = execution::fixture_consent_document(
+        let mut consent = execution::fixture_consent_document(
             2,
             &i.comparison.merge_base,
             p,
@@ -170,6 +177,9 @@ impl Fixture {
             &i.engine_digest,
             &i.engine_metadata_digest,
         );
+        if p.max_details == 0 {
+            consent["operator"]["report_origin"] = json!(CHECKS_ONLY_ORIGIN);
+        }
         storage.connection.execute("INSERT INTO app_publication_consents(app_id,installation_id,repository_id,revision,actor_id,created_at,document,digest) VALUES(1,2,3,1,4,1,?1,?2)",params![consent.to_string(),i.consent_digest]).unwrap();
         storage.connection.execute("INSERT INTO app_execution_grants(app_id,installation_id,repository_id,scope_revision,consent_digest,engine_digest,engine_metadata_digest,policy,enabled) VALUES(1,2,3,1,?1,?2,?3,?4,1)",params![i.consent_digest,i.engine_digest,i.engine_metadata_digest,serde_json::to_string(p).unwrap()]).unwrap();
         Arc::new(AppExecutionQueue::new(storage, 1).unwrap())

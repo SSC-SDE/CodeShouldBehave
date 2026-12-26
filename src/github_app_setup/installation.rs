@@ -66,6 +66,7 @@ pub struct GitHubInstallationBroker {
     admission: Mutex<()>,
     pass_admission: Mutex<()>,
     tickets: std::sync::atomic::AtomicUsize,
+    repository_boundary: Option<(i64, i64)>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -91,37 +92,63 @@ impl Transport for Https {
         token: &str,
         body: Option<&Value>,
     ) -> Result<Value> {
-        let mut auth = ureq::http::HeaderValue::from_str(&format!("Bearer {token}"))
-            .map_err(|_| SetupError::Authentication)?;
-        auth.set_sensitive(true);
         let url = format!("https://api.github.com{path}");
+        let headers = |token: &str| -> Result<Option<ureq::http::HeaderValue>> {
+            if token.is_empty() && method == "GET" {
+                return Ok(None);
+            }
+            if token.is_empty() {
+                return Err(SetupError::Authentication);
+            }
+            let mut value = ureq::http::HeaderValue::from_str(&format!("Bearer {token}"))
+                .map_err(|_| SetupError::Authentication)?;
+            value.set_sensitive(true);
+            Ok(Some(value))
+        };
+        let auth = headers(token)?;
         let mut response = match method {
-            "GET" => self
-                .0
-                .get(url)
-                .header("Authorization", auth)
-                .header("Accept", "application/vnd.github+json")
-                .header("X-GitHub-Api-Version", "2026-03-10")
-                .header("User-Agent", "CodeShouldBehave-App")
-                .call(),
-            "POST" => self
-                .0
-                .post(url)
-                .header("Authorization", auth)
-                .header("Accept", "application/vnd.github+json")
-                .header("X-GitHub-Api-Version", "2026-03-10")
-                .header("User-Agent", "CodeShouldBehave-App")
-                .header("Content-Type", "application/json")
-                .send(
-                    serde_json::to_vec(body.ok_or(SetupError::Invalid)?)
-                        .map_err(|_| SetupError::Invalid)?,
-                ),
+            "GET" => {
+                let mut request = self
+                    .0
+                    .get(url)
+                    .header("Accept", "application/vnd.github+json")
+                    .header("X-GitHub-Api-Version", "2026-03-10")
+                    .header("User-Agent", "CodeShouldBehave-App");
+                if let Some(auth) = auth {
+                    request = request.header("Authorization", auth);
+                }
+                request.call()
+            }
+            "POST" | "PATCH" => {
+                let request = if method == "POST" {
+                    self.0.post(url)
+                } else {
+                    self.0.patch(url)
+                };
+                request
+                    .header("Authorization", auth.ok_or(SetupError::Authentication)?)
+                    .header("Accept", "application/vnd.github+json")
+                    .header("X-GitHub-Api-Version", "2026-03-10")
+                    .header("User-Agent", "CodeShouldBehave-App")
+                    .header("Content-Type", "application/json")
+                    .send(
+                        serde_json::to_vec(body.ok_or(SetupError::Invalid)?)
+                            .map_err(|_| SetupError::Invalid)?,
+                    )
+            }
             _ => return Err(SetupError::Invalid),
         }
         .map_err(|_| SetupError::Unavailable)?;
         match response.status().as_u16() {
             200 | 201 => {}
             401 => return Err(SetupError::Authentication),
+            403 if response
+                .headers()
+                .get("x-ratelimit-remaining")
+                .is_some_and(|v| v == "0") =>
+            {
+                return Err(SetupError::Capacity);
+            }
             403 | 404 => return Err(SetupError::Denied),
             429 => return Err(SetupError::Capacity),
             _ => return Err(SetupError::Unavailable),
@@ -209,7 +236,12 @@ impl GitHubInstallationBroker {
             admission: Mutex::new(()),
             pass_admission: Mutex::new(()),
             tickets: std::sync::atomic::AtomicUsize::new(0),
+            repository_boundary: None,
         })
+    }
+    pub(super) fn restrict_to(mut self, installation: i64, repository: i64) -> Self {
+        self.repository_boundary = Some((installation, repository));
+        self
     }
     fn jwt(&self, at: i64) -> Result<String> {
         if !(60..=i64::MAX - 600).contains(&at) {
@@ -249,6 +281,12 @@ impl GitHubInstallationBroker {
     ) -> Result<InstallationCredential> {
         if installation <= 0 || repository <= 0 {
             return Err(SetupError::Invalid);
+        }
+        if self
+            .repository_boundary
+            .is_some_and(|scope| scope != (installation, repository))
+        {
+            return Err(SetupError::Denied);
         }
         let jwt = self.jwt(at)?;
         let start = Instant::now();
@@ -579,12 +617,13 @@ fn check_matches(check: &Value, payload: &Value, app: i64) -> Result<i64> {
             "name",
             "head_sha",
             "external_id",
-            "details_url",
             "status",
             "conclusion",
         ]
         .iter()
         .any(|key| check[key] != payload[key])
+        // GitHub may fill an omitted details URL with the App homepage.
+        || (!payload["details_url"].is_null() && check["details_url"] != payload["details_url"])
         || check["output"]["title"] != payload["output"]["title"]
         || check["output"]["summary"] != payload["output"]["summary"]
     {

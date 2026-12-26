@@ -28,15 +28,22 @@ impl InstallationSession<'_> {
         let start = Instant::now();
         let mut calls = 0;
         let mut total = 0;
+        // The Checks-only canary never grants its installation token to Git
+        // object reads. If repository visibility changes mid-fetch, GitHub
+        // itself refuses access to private objects rather than relying on a
+        // check made earlier in this pass.
+        let token = if self.broker.repository_boundary.is_some() {
+            ""
+        } else {
+            &self.credential.token
+        };
         let mut get = |path: String| -> Result<Value> {
             self.credential.check(super::super::now()?)?;
             if calls >= 70 || start.elapsed() > Duration::from_secs(45) {
                 return Err(SetupError::Capacity);
             }
             calls += 1;
-            let value = self
-                .broker
-                .request("GET", &path, &self.credential.token, None)?;
+            let value = self.broker.request("GET", &path, token, None)?;
             total += serde_json::to_vec(&value)
                 .map_err(|_| SetupError::Invalid)?
                 .len();

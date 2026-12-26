@@ -17,6 +17,9 @@ struct Api {
     calls: AtomicUsize,
     checks: Mutex<Vec<Value>>,
     discover_existing: AtomicBool,
+    visibility_lost: AtomicBool,
+    lose_final_response: AtomicBool,
+    native: bool,
 }
 impl Transport for Arc<Api> {
     fn request(
@@ -27,7 +30,11 @@ impl Transport for Arc<Api> {
         body: Option<&Value>,
     ) -> Result<Value> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        assert!(!token.is_empty());
+        let object_request = path.starts_with("/repos/fixture/app/git/");
+        assert_eq!(token.is_empty(), self.native && object_request);
+        if object_request && self.visibility_lost.load(Ordering::SeqCst) {
+            return Err(SetupError::Denied);
+        }
         let permissions =
             json!({"contents":"read","pull_requests":"read","checks":"write","metadata":"read"});
         let c = self.comparison.lock().unwrap();
@@ -66,6 +73,9 @@ impl Transport for Arc<Api> {
                 let mut value = body.unwrap().clone();
                 value["id"] = json!(99);
                 value["app"] = json!({"id":1});
+                if self.native && value["details_url"].is_null() {
+                    value["details_url"] = json!("https://github.com/apps/fixture");
+                }
                 self.checks.lock().unwrap().push(value.clone());
                 Ok(value)
             }
@@ -81,6 +91,11 @@ impl Transport for Arc<Api> {
                 let check = checks.first_mut().ok_or(SetupError::Conflict)?;
                 for (key, value) in body.unwrap().as_object().unwrap() {
                     check[key] = value.clone();
+                }
+                if check["conclusion"] == "neutral"
+                    && self.lose_final_response.swap(false, Ordering::SeqCst)
+                {
+                    return Err(SetupError::Unavailable);
                 }
                 Ok(check.clone())
             }
@@ -141,7 +156,14 @@ impl Harness {
     }
 
     fn with_webhook(webhook: bool) -> Self {
-        let f = Fixture::new();
+        Self::with_mode(webhook, false)
+    }
+    fn with_mode(webhook: bool, native: bool) -> Self {
+        let f = if native {
+            Fixture::checks_only()
+        } else {
+            Fixture::new()
+        };
         let queue = f.queue();
         let key = signer();
         let storage =
@@ -177,6 +199,9 @@ impl Harness {
             calls: AtomicUsize::new(0),
             checks: Mutex::new(vec![]),
             discover_existing: AtomicBool::new(false),
+            visibility_lost: AtomicBool::new(false),
+            lose_final_response: AtomicBool::new(false),
+            native,
         });
         let ephemeral = std::process::Command::new("openssl")
             .args([
@@ -202,27 +227,39 @@ impl Harness {
             result,
             fail: AtomicBool::new(false),
         });
-        let reports = Arc::new(
-            AppReportStore::new(
-                f.root.join("reports"),
-                storage(),
-                queue.clone(),
-                key.public_key().to_vec(),
-                1,
-            )
-            .unwrap(),
-        );
-        let dispatcher = AppDispatcher::new(AppDispatchConfig {
-            budget: Arc::new(AppRequestBudget::new(storage(), 1).unwrap()),
-            queue,
-            inbox: webhook.then_some(inbox),
-            broker: Arc::new(broker),
-            worker: worker.clone(),
-            reports,
-            readback: readback.clone(),
-            signer: key,
-            report_origin: "https://reports.example.test".into(),
-        })
+        let budget = Arc::new(AppRequestBudget::new(storage(), 1).unwrap());
+        let dispatcher = if native {
+            AppDispatcher::new_checks_only(ChecksOnlyDispatchConfig {
+                budget,
+                queue,
+                broker,
+                worker: worker.clone(),
+                installation_id: 2,
+                repository_id: 3,
+            })
+        } else {
+            let reports = Arc::new(
+                AppReportStore::new(
+                    f.root.join("reports"),
+                    storage(),
+                    queue.clone(),
+                    key.public_key().to_vec(),
+                    1,
+                )
+                .unwrap(),
+            );
+            AppDispatcher::new(AppDispatchConfig {
+                budget,
+                queue,
+                inbox: webhook.then_some(inbox),
+                broker: Arc::new(broker),
+                worker: worker.clone(),
+                reports,
+                readback: readback.clone(),
+                signer: key,
+                report_origin: "https://reports.example.test".into(),
+            })
+        }
         .unwrap();
         Self {
             f,
@@ -332,6 +369,9 @@ fn broker_never_sends_a_request_without_remaining_tickets() {
         calls: AtomicUsize::new(0),
         checks: Mutex::new(vec![]),
         discover_existing: AtomicBool::new(false),
+        visibility_lost: AtomicBool::new(false),
+        lose_final_response: AtomicBool::new(false),
+        native: false,
     });
     let mut broker =
         GitHubInstallationBroker::new(1, "client123".into(), &ephemeral.stdout).unwrap();
@@ -345,6 +385,71 @@ fn broker_never_sends_a_request_without_remaining_tickets() {
     assert_eq!(api.calls.load(Ordering::SeqCst), 1);
     assert!(matches!(broker.issue(2, 3), Err(SetupError::Capacity)));
     assert_eq!(api.calls.load(Ordering::SeqCst), 1);
+    let broker = broker.restrict_to(2, 3);
+    let _pass = broker.begin_pass(5).unwrap();
+    assert!(matches!(
+        broker.issue(168299318, 3),
+        Err(SetupError::Denied)
+    ));
+    assert!(matches!(broker.issue(2, 4), Err(SetupError::Denied)));
+    assert_eq!(api.calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn checks_only_retries_lost_final_response_without_persisting_findings() {
+    let h = Harness::with_mode(false, true);
+    h.api.discover_existing.store(true, Ordering::SeqCst);
+    h.api.lose_final_response.store(true, Ordering::SeqCst);
+    assert_eq!(h.dispatcher.tick().unwrap(), DispatchOutcome::Idle);
+    assert!(matches!(h.dispatcher.tick(), Err(SetupError::Unavailable)));
+    let first = h.api.checks.lock().unwrap()[0].clone();
+    assert_eq!(first["conclusion"], "neutral");
+    assert_eq!(
+        first["details_url"],
+        "https://github.com/fixture/app/pull/7/checks"
+    );
+    let summary = first["output"]["summary"].as_str().unwrap();
+    assert!(summary.contains("Architecture: before → after"));
+    assert!(summary.contains("may affect callers or compatibility"));
+    assert!(summary.contains("not runtime-verified"));
+    assert!(!summary.contains("src/lib.rs"));
+    assert!(!h.f.root.join("reports").exists());
+    h.sql("UPDATE app_analysis_jobs SET available_at=0");
+    // Idle/pending progress can run between the lost PATCH and re-analysis.
+    for _ in 0..3 {
+        h.dispatcher.tick().unwrap();
+    }
+    assert_eq!(h.api.checks.lock().unwrap().as_slice(), &[first]);
+    let c = rusqlite::Connection::open(h.f.root.join("state.db")).unwrap();
+    let state: (String, i64, i64, bool) = c.query_row(
+        "SELECT state,check_id,(SELECT count(*) FROM app_report_intents),EXISTS(SELECT 1 FROM app_check_progress WHERE create_payload LIKE '%before%' OR create_payload LIKE '%src/lib.rs%') FROM app_analysis_jobs",
+        [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+    ).unwrap();
+    assert_eq!(state, ("delivered".into(), 99, 0, false));
+}
+
+#[test]
+fn checks_only_revocation_and_loss_of_public_object_access_fail_closed() {
+    for revoke in [true, false] {
+        let h = Harness::with_mode(false, true);
+        h.api.discover_existing.store(true, Ordering::SeqCst);
+        h.worker.revoke.store(revoke, Ordering::SeqCst);
+        h.api.visibility_lost.store(!revoke, Ordering::SeqCst);
+        assert_eq!(h.dispatcher.tick().unwrap(), DispatchOutcome::Idle);
+        assert!(matches!(h.dispatcher.tick(), Err(SetupError::Denied)));
+        assert!(
+            h.api
+                .checks
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|c| c["conclusion"] != "neutral")
+        );
+        assert!(!h.f.root.join("reports").exists());
+        if !revoke {
+            assert!(h.worker.result.lock().unwrap().is_none());
+        }
+    }
 }
 
 #[test]

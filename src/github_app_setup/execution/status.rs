@@ -8,7 +8,7 @@ fn progress_payload(id: &str, input: &AnalysisInput, state: &str) -> Result<Valu
         "staged" | "published" => ("in_progress", "Publishing · Report verification pending"),
         "failed" => (
             "completed",
-            "Failed · Analysis or report delivery unavailable",
+            "Failed · Analysis or Check delivery unavailable",
         ),
         _ => return Err(SetupError::Conflict),
     };
@@ -23,6 +23,98 @@ fn progress_payload(id: &str, input: &AnalysisInput, state: &str) -> Result<Valu
 }
 
 impl AppExecutionQueue {
+    pub(in crate::github_app_setup) fn checks_only_scope(
+        &self,
+        installation: i64,
+        repository: i64,
+    ) -> Result<()> {
+        if installation <= 0 || repository <= 0 {
+            return Err(SetupError::Invalid);
+        }
+        let s = self.storage.lock().map_err(|_| SetupError::Unavailable)?;
+        let unexpected: bool = s.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM app_report_intents) OR EXISTS(SELECT 1 FROM app_architecture_previews) OR EXISTS(SELECT 1 FROM app_execution_grants WHERE enabled=1 AND (app_id,installation_id,repository_id)!=(?1,?2,?3))",
+            params![self.app_id, installation, repository],
+            |r| r.get(0),
+        ).map_err(db)?;
+        if unexpected {
+            return Err(SetupError::Denied);
+        }
+        match grant(&s.connection, self.app_id, installation, repository) {
+            Ok(g) if g.origin == super::super::CHECKS_ONLY_ORIGIN && g.policy.max_details == 0 => {
+                Ok(())
+            }
+            Err(SetupError::Denied) => Ok(()),
+            Ok(_) => Err(SetupError::Denied),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Persist only the final Check ID and job status. Source-derived Markdown
+    /// is never part of the create fence, SQLite outbox, or recovery state.
+    pub(in crate::github_app_setup) fn complete_native_check(
+        &self,
+        lease: &AnalysisLease,
+        bundle: &PublicBundle,
+        provider: &dyn AppExecutionProvider,
+        writer: &dyn AppCheckDelivery,
+    ) -> Result<()> {
+        if lease.input.app_id != self.app_id {
+            return Err(SetupError::Denied);
+        }
+        let rendered = super::super::check_summary::review_summary(bundle)?;
+        let mut s = self.storage.lock().map_err(|_| SetupError::Unavailable)?;
+        let tx = s
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db)?;
+        lease_fence(&tx, lease, now()?)?;
+        let input = &lease.input;
+        let g = current_grant(&tx, input)?;
+        if g.policy.max_details != 0 {
+            return Err(SetupError::Denied);
+        }
+        verify_worker_binding(
+            input,
+            &g,
+            bundle,
+            &bundle.manifest.engine,
+            super::super::CHECKS_ONLY_ORIGIN,
+        )?;
+        let check: i64 = tx
+            .query_row(
+                "SELECT check_id FROM app_analysis_jobs WHERE id=?1 AND check_id IS NOT NULL",
+                [&lease.id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db)?
+            .ok_or(SetupError::Unavailable)?;
+        let pr = &input.comparison;
+        let url = format!(
+            "{}/{}/{}/pull/{}/checks",
+            super::super::CHECKS_ONLY_ORIGIN,
+            g.policy.repository.owner,
+            g.policy.repository.name,
+            pr.number
+        );
+        let summary = format!(
+            "{rendered}\n\nMerge base: `{}` · Head: `{}`\n\nAdvisory only. This Check does not approve merging.",
+            pr.merge_base, pr.head
+        );
+        let payload = json!({"name":"CodeShouldBehave / Architecture","head_sha":pr.head,
+            "external_id":format!("csb-app-v1:{}",lease.id),"details_url":url,
+            "status":"completed","conclusion":"neutral",
+            "output":{"title":super::super::dispatch::CHECKS_ONLY_TITLE,"summary":summary}});
+        recheck(input, provider)?;
+        lease_fence(&tx, lease, now()?)?;
+        if writer.update(input.repository_id, check, &payload)? != check {
+            return Err(SetupError::Conflict);
+        }
+        tx.execute("UPDATE app_analysis_jobs SET state='delivered',lease=NULL,lease_until=NULL WHERE id=?1", [&lease.id]).map_err(db)?;
+        tx.commit().map_err(db)
+    }
+
     /// Select one eligible progress update. Failed/incomplete checks never imply safety.
     pub fn pending_progress(&self) -> Result<Option<String>> {
         let s = self.storage.lock().map_err(|_| SetupError::Unavailable)?;

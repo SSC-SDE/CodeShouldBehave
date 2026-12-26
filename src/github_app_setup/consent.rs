@@ -85,10 +85,11 @@ impl<P: GitHubSetupProvider> AppSetupHost<P> {
         )?;
         let context:String=storage.connection.query_row("SELECT context FROM app_architecture_acceptances WHERE app_id=?1 AND installation_id=?2 AND repository_id=?3 AND scope_revision=?4",params![self.config.app_id,installation,repository,saved.revision],|r|r.get(0)).optional().map_err(db)?.ok_or(SetupError::Conflict)?;
         let expected:i64=storage.connection.query_row("SELECT coalesce(max(revision),0) FROM app_publication_consents WHERE app_id=?1 AND installation_id=?2 AND repository_id=?3",params![self.config.app_id,installation,repository],|r|r.get(0)).map_err(db)?;
-        let policy:PublicPolicy=serde_json::from_value(json!({"schema_version":"csb-public-policy-v1","repository":{"id":repository,"owner":choice.owner,"name":choice.name},"public":true,"publication_consent":true,"include":saved.document.include,"exclude":saved.document.exclude,"baseline_mode":"merge_base","max_details":100})).map_err(|_|SetupError::Invalid)?;
+        let checks_only = self.checks_only();
+        let policy:PublicPolicy=serde_json::from_value(json!({"schema_version":"csb-public-policy-v1","repository":{"id":repository,"owner":choice.owner,"name":choice.name},"public":true,"publication_consent":true,"include":saved.document.include,"exclude":saved.document.exclude,"baseline_mode":"merge_base","max_details":if checks_only {0} else {100}})).map_err(|_|SetupError::Invalid)?;
         policy.validate().map_err(|_| SetupError::Invalid)?;
         Ok(
-            json!({"schema":"csb-app-publication-consent-v1","app_id":self.config.app_id,"installation_id":installation,"repository_id":repository,"actor_id":actor,"expected_revision":expected,"scope_revision":saved.revision,"scope_commit":saved.document.commit,"context_digest":sha256(context.as_bytes()),"operator":operator,"policy":policy,"expires_at":expires,"retention_days":7,"source_visibility":"public authorized excerpts","analysis":"static only; incomplete coverage requires review","limits":{"unique_blobs":64,"blob_bytes":262144,"report_bytes":8388608,"job_rest_reservations":384,"installation_daily_rest_reservations":2000},"activation":"off"}),
+            json!({"schema":"csb-app-publication-consent-v1","app_id":self.config.app_id,"installation_id":installation,"repository_id":repository,"actor_id":actor,"expected_revision":expected,"scope_revision":saved.revision,"scope_commit":saved.document.commit,"context_digest":sha256(context.as_bytes()),"operator":operator,"policy":policy,"expires_at":expires,"retention_days":if checks_only {0} else {7},"source_visibility":if checks_only {"No source excerpts. GitHub stores the advisory Check; CodeShouldBehave does not host a report."} else {"public authorized excerpts"},"analysis":"static only; incomplete coverage requires review","limits":{"unique_blobs":64,"blob_bytes":262144,"report_bytes":8388608,"job_rest_reservations":384,"installation_daily_rest_reservations":2000},"activation":"off"}),
         )
     }
     pub fn publication_consent_status(
@@ -142,7 +143,7 @@ impl<P: GitHubSetupProvider> AppSetupHost<P> {
     ) -> Result<Value> {
         let at = now()?;
         if !input.allow_automatic_analysis
-            || !input.allow_public_source
+            || input.allow_public_source == self.checks_only()
             || !input.allow_checks
             || input.expires_at <= at
             || input.expires_at > at + 600

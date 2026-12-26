@@ -1726,6 +1726,70 @@ fn publication_input(p: &serde_json::Value) -> PublicationConsentInput {
 }
 #[cfg(feature = "github-app")]
 #[test]
+fn checks_only_onboarding_never_persists_preview_or_consents_to_excerpts() {
+    let (mut f, token) = scanning_fixture();
+    Arc::get_mut(&mut f.host).unwrap().publication_policy = Some(
+        PublicationOperatorPolicy::new(CHECKS_ONLY_ORIGIN.into(), "a".repeat(64), "b".repeat(64))
+            .unwrap(),
+    );
+    let previous = f.host.preview_architecture(&token, scan_input()).unwrap();
+    f.host.logout(&token).unwrap();
+    let token = selected(&f);
+    assert_eq!(
+        f.host
+            .confirm_architecture(&token, architecture_input(&previous))
+            .err(),
+        Some(SetupError::Conflict)
+    );
+    let preview = f.host.preview_architecture(&token, scan_input()).unwrap();
+    let rows: i64 = f
+        .host
+        .storage
+        .lock()
+        .unwrap()
+        .connection
+        .query_row("SELECT count(*) FROM app_architecture_previews", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(rows, 0);
+    let result = f
+        .host
+        .confirm_architecture(&token, architecture_input(&preview))
+        .unwrap();
+    assert_eq!(
+        result["context"]["components"][0]["evidence"],
+        serde_json::json!([])
+    );
+    assert_eq!(
+        result["context"]["components"][0]["stack_candidates"],
+        serde_json::json!([])
+    );
+    assert_eq!(result["activation"], "off");
+    assert_eq!(
+        f.host
+            .confirm_architecture(&token, architecture_input(&preview))
+            .err(),
+        Some(SetupError::Conflict)
+    );
+
+    let document = f.host.preview_publication_consent(&token, 20, 30).unwrap();
+    assert_eq!(document["document"]["retention_days"], 0);
+    assert_eq!(document["document"]["policy"]["max_details"], 0);
+    assert_eq!(
+        f.host
+            .confirm_publication_consent(&token, publication_input(&document))
+            .err(),
+        Some(SetupError::Invalid)
+    );
+    let mut consent = publication_input(&document);
+    consent.allow_public_source = false;
+    let saved = f.host.confirm_publication_consent(&token, consent).unwrap();
+    assert_eq!(saved["activation"], "off");
+}
+
+#[cfg(feature = "github-app")]
+#[test]
 fn final_consent_is_explicit_revision_bound_inactive_and_irreversibly_revocable() {
     let (f, t) = consent_fixture();
     let p = f.host.preview_publication_consent(&t, 20, 30).unwrap();

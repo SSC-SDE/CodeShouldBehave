@@ -71,15 +71,16 @@ impl Transport for Https {
             {
                 return Err(SetupError::Invalid);
             }
-            let mut auth = ureq::http::HeaderValue::from_str(&format!(
-                "Bearer {}",
-                r.token.ok_or(SetupError::Authentication)?
-            ))
-            .map_err(|_| SetupError::Authentication)?;
-            auth.set_sensitive(true);
-            self.agent
-                .get(format!("{API}{}", r.path))
-                .header("Authorization", auth)
+            let mut request = self.agent.get(format!("{API}{}", r.path));
+            if let Some(token) = r.token {
+                let mut auth = ureq::http::HeaderValue::from_str(&format!("Bearer {token}"))
+                    .map_err(|_| SetupError::Authentication)?;
+                auth.set_sensitive(true);
+                request = request.header("Authorization", auth);
+            } else if !blob_path(r.path) {
+                return Err(SetupError::Authentication);
+            }
+            request
                 .header("Accept", "application/vnd.github+json")
                 .header("X-GitHub-Api-Version", "2026-03-10")
                 .header("User-Agent", "CodeShouldBehave-App-Setup")
@@ -215,6 +216,7 @@ pub struct GitHubWebProvider {
     client_secret: String,
     transport: Arc<dyn Transport>,
     active: AtomicUsize,
+    repository_boundary: Option<(i64, i64)>,
 }
 impl GitHubWebProvider {
     pub fn new(config: SetupConfig, client_secret: String) -> Result<Self> {
@@ -231,7 +233,15 @@ impl GitHubWebProvider {
             client_secret,
             transport: Arc::new(Https::new()),
             active: AtomicUsize::new(0),
+            repository_boundary: None,
         })
+    }
+    pub fn with_public_repository(mut self, installation: i64, repository: i64) -> Result<Self> {
+        if installation <= 0 || repository <= 0 {
+            return Err(SetupError::Invalid);
+        }
+        self.repository_boundary = Some((installation, repository));
+        Ok(self)
     }
     fn permit(&self) -> Result<Permit<'_>> {
         self.active
@@ -327,6 +337,12 @@ impl GitHubSetupProvider for GitHubWebProvider {
         if credential.expires_at_s <= now()? || !slug(&repo.owner) || !slug(&repo.name) {
             return Err(SetupError::Authentication);
         }
+        if self
+            .repository_boundary
+            .is_some_and(|ids| ids != (repo.installation_id, repo.repository_id))
+        {
+            return Err(SetupError::Denied);
+        }
         if files.len() > scan_worker::MAX_SOURCE_FILES
             || files.iter().any(|f| {
                 f.kind != "file"
@@ -341,10 +357,14 @@ impl GitHubSetupProvider for GitHubWebProvider {
         let mut pass = Pass::new(self.transport.as_ref());
         let mut result = Vec::new();
         for file in files {
-            let data = pass.get(
-                &format!("/repos/{}/{}/git/blobs/{}", repo.owner, repo.name, file.oid),
-                credential.token(),
-            )?;
+            let data = pass.request(ProviderRequest {
+                path: &format!("/repos/{}/{}/git/blobs/{}", repo.owner, repo.name, file.oid),
+                token: self
+                    .repository_boundary
+                    .is_none()
+                    .then(|| credential.token()),
+                form: None,
+            })?;
             let size = data
                 .get("size")
                 .and_then(Value::as_u64)
@@ -506,6 +526,13 @@ impl GitHubSetupProvider for GitHubWebProvider {
         )?;
         let mut repositories = vec![];
         for installation in installations {
+            let installation_id = id(&installation, "id")?;
+            if self
+                .repository_boundary
+                .is_some_and(|(i, _)| i != installation_id)
+            {
+                continue;
+            }
             let app_id = id(&installation, "app_id")?;
             if app_id != self.config.app_id {
                 continue;
@@ -533,7 +560,6 @@ impl GitHubSetupProvider for GitHubWebProvider {
             {
                 continue;
             }
-            let installation_id = id(&installation, "id")?;
             let entries = pass.pages(
                 &format!("/user/installations/{installation_id}/repositories"),
                 "repositories",
@@ -542,7 +568,10 @@ impl GitHubSetupProvider for GitHubWebProvider {
             )?;
             for repo in entries {
                 let repository_id = id(&repo, "id")?;
-                if repo.get("private").and_then(Value::as_bool) != Some(false)
+                if self
+                    .repository_boundary
+                    .is_some_and(|(_, r)| r != repository_id)
+                    || repo.get("private").and_then(Value::as_bool) != Some(false)
                     || repo.get("visibility").and_then(Value::as_str) != Some("public")
                     || repo.pointer("/permissions/admin").and_then(Value::as_bool) != Some(true)
                 {

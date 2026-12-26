@@ -44,6 +44,8 @@ pub use webhook::{
     AppWebhookInbox, PublicWebhookScope, WebhookNotification, WebhookReceipt, webhook_router,
 };
 #[cfg(feature = "github-app")]
+mod check_summary;
+#[cfg(feature = "github-app")]
 mod dispatch;
 #[cfg(feature = "github-app")]
 mod execution;
@@ -54,7 +56,9 @@ pub mod private_reports;
 #[cfg(feature = "github-app")]
 mod report_host;
 #[cfg(feature = "github-app")]
-pub use dispatch::{AppDispatchConfig, AppDispatcher, DispatchOutcome};
+pub use dispatch::{
+    AppDispatchConfig, AppDispatcher, CHECKS_ONLY_ORIGIN, ChecksOnlyDispatchConfig, DispatchOutcome,
+};
 #[cfg(feature = "github-app")]
 pub use pr_worker::{
     AppPrWorker, GitObject, PrWorkerOutput, PrWorkerRequest, SandboxPrWorker, analyze_pr_objects,
@@ -261,6 +265,7 @@ pub struct AppSetupHost<P> {
     sessions: Mutex<BTreeMap<String, Session>>,
     scan_admission: Mutex<()>,
     scan_worker: Option<std::sync::Arc<dyn AppScanWorker>>,
+    preview_cache: Mutex<BTreeMap<String, architecture_preview::PendingPreview>>,
     #[cfg(feature = "github-app")]
     publication_policy: Option<PublicationOperatorPolicy>,
 }
@@ -272,6 +277,7 @@ impl<P: GitHubSetupProvider> AppSetupHost<P> {
             config,
             sessions: Mutex::new(BTreeMap::new()),
             scan_worker: None,
+            preview_cache: Mutex::new(BTreeMap::new()),
             #[cfg(feature = "github-app")]
             publication_policy: None,
             scan_admission: Mutex::new(()),
@@ -291,6 +297,19 @@ impl<P: GitHubSetupProvider> AppSetupHost<P> {
             false
         }
     }
+    fn checks_only(&self) -> bool {
+        #[cfg(feature = "github-app")]
+        {
+            self.publication_policy
+                .as_ref()
+                .is_some_and(|p| p.report_origin == CHECKS_ONLY_ORIGIN)
+        }
+        #[cfg(not(feature = "github-app"))]
+        {
+            false
+        }
+    }
+
     pub fn scan_available(&self) -> bool {
         self.scan_worker.is_some()
     }
@@ -567,10 +586,17 @@ impl<P: GitHubSetupProvider> AppSetupHost<P> {
         Ok(r)
     }
     pub fn logout(&self, token: &str) -> Result<()> {
+        let session = digest(token);
         self.sessions
             .lock()
             .map_err(|_| SetupError::Unavailable)?
-            .remove(&digest(token));
+            .remove(&session);
+        if self.checks_only() {
+            self.preview_cache
+                .lock()
+                .map_err(|_| SetupError::Unavailable)?
+                .retain(|_, p| p.session != session);
+        }
         Ok(())
     }
 }

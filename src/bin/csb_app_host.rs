@@ -4,10 +4,10 @@ use flowdiff::{
     Storage,
     github_app_setup::{
         AppDispatchConfig, AppDispatcher, AppExecutionQueue, AppOfflineRecovery, AppReceiptSigner,
-        AppReportStore, AppRequestBudget, AppSetupHost, AppWebhookInbox, GitHubInstallationBroker,
-        GitHubWebProvider, HttpsReportReadback, PublicWebhookScope, PublicationOperatorPolicy,
-        SandboxPrWorker, SandboxPreviewWorker, SetupConfig, app_report_router, router,
-        webhook_router,
+        AppReportStore, AppRequestBudget, AppSetupHost, AppWebhookInbox, CHECKS_ONLY_ORIGIN,
+        ChecksOnlyDispatchConfig, GitHubInstallationBroker, GitHubWebProvider, HttpsReportReadback,
+        PublicWebhookScope, PublicationOperatorPolicy, SandboxPrWorker, SandboxPreviewWorker,
+        SetupConfig, app_report_router, router, webhook_router,
     },
 };
 use std::{
@@ -51,6 +51,10 @@ fn secret_file(path: &Path) -> Result<String, ()> {
         .map(|v| v.trim().to_owned())
         .map_err(|_| ())
 }
+fn positive_id(value: &str) -> Result<i64, ()> {
+    let id: i64 = value.parse().map_err(|_| ())?;
+    (id > 0).then_some(id).ok_or(())
+}
 fn options() -> Result<BTreeMap<String, String>, ()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     if args.len() % 2 != 0 {
@@ -81,6 +85,8 @@ fn options() -> Result<BTreeMap<String, String>, ()> {
                 | "--pr-engine"
                 | "--pr-sha256"
                 | "--dispatch-mode"
+                | "--checks-installation-id"
+                | "--checks-repository-id"
                 | "--restore-from"
                 | "--recovery-anchor-file"
                 | "--recovery-anchor-sha256"
@@ -178,6 +184,28 @@ async fn run() -> Result<(), ()> {
         )),
         _ => return Err(()),
     };
+    let checks_scope = match (
+        opts.get("--checks-installation-id"),
+        opts.get("--checks-repository-id"),
+    ) {
+        (None, None) => None,
+        (Some(i), Some(r)) => Some((positive_id(i)?, positive_id(r)?)),
+        _ => return Err(()),
+    };
+    if checks_scope.is_some()
+        && (webhook.is_some()
+            || [
+                "--report-origin",
+                "--report-listen",
+                "--report-signing-key-file",
+                "--restore-from",
+            ]
+            .iter()
+            .any(|k| opts.contains_key(*k))
+            || std::fs::symlink_metadata(state.join("reports")).is_ok())
+    {
+        return Err(());
+    }
     restore_state(&opts, &state, app_id)?;
     if !state.exists() {
         let mut builder = std::fs::DirBuilder::new();
@@ -210,6 +238,11 @@ async fn run() -> Result<(), ()> {
         secret_file(Path::new(get("--client-secret-file")?))?,
     )
     .map_err(|_| ())?;
+    let provider = if let Some((i, r)) = checks_scope {
+        provider.with_public_repository(i, r).map_err(|_| ())?
+    } else {
+        provider
+    };
     let mut host = AppSetupHost::new(
         Storage::open(&state.join("app.sqlite"), &state.join("artifacts")).map_err(|_| ())?,
         provider,
@@ -232,14 +265,17 @@ async fn run() -> Result<(), ()> {
             .map_err(|_| ())?,
         ));
     }
-    if let (Some(origin), Some(engine)) = (opts.get("--report-origin"), opts.get("--pr-sha256")) {
+    let target_origin = checks_scope
+        .map(|_| CHECKS_ONLY_ORIGIN)
+        .or_else(|| opts.get("--report-origin").map(String::as_str));
+    if let (Some(origin), Some(engine)) = (target_origin, opts.get("--pr-sha256")) {
         let metadata = serde_json::json!({"package":"flowdiff","version":env!("CARGO_PKG_VERSION"),"hld_generator":flowdiff::design::HLD_GENERATOR_VERSION,"lld_generator":flowdiff::lld::LLD_GENERATOR_VERSION,"lld_parser":flowdiff::lld::LLD_IR_VERSION,"public_projection":flowdiff::public_report::PUBLIC_SCHEMA});
         let hash = flowdiff::public_report::sha256(
             &flowdiff::public_report::canonical_json(&metadata).map_err(|_| ())?,
         );
         host = host
             .with_publication_policy(
-                PublicationOperatorPolicy::new(origin.clone(), engine.clone(), hash)
+                PublicationOperatorPolicy::new(origin.to_owned(), engine.clone(), hash)
                     .map_err(|_| ())?,
             )
             .map_err(|_| ())?;
@@ -267,19 +303,11 @@ async fn run() -> Result<(), ()> {
         "--pr-engine",
         "--pr-sha256",
         "--dispatch-mode",
+        "--checks-installation-id",
+        "--checks-repository-id",
     ];
     let mut runtime = None;
     if execution_keys.iter().any(|k| opts.contains_key(*k)) {
-        let report_origin = get("--report-origin")?.clone();
-        if report_origin.eq_ignore_ascii_case(get("--origin")?) {
-            return Err(());
-        }
-        let report_listen: std::net::SocketAddr =
-            get("--report-listen")?.parse().map_err(|_| ())?;
-        if !report_listen.ip().is_loopback() || report_listen.port() == 0 || report_listen == listen
-        {
-            return Err(());
-        }
         let mode = opts
             .get("--dispatch-mode")
             .map(String::as_str)
@@ -287,40 +315,16 @@ async fn run() -> Result<(), ()> {
         if !matches!(mode, "paused" | "consented") {
             return Err(());
         }
-        let queue = Arc::new(
-            AppExecutionQueue::new(
-                Storage::open(&state.join("app.sqlite"), &state.join("artifacts"))
-                    .map_err(|_| ())?,
-                app_id,
-            )
-            .map_err(|_| ())?,
-        );
-        let signer = Arc::new(
-            AppReceiptSigner::from_pkcs8(&private_bytes(
-                Path::new(get("--report-signing-key-file")?),
-                16384,
-            )?)
-            .map_err(|_| ())?,
-        );
-        let reports = Arc::new(
-            AppReportStore::new(
-                state.join("reports"),
-                Storage::open(&state.join("app.sqlite"), &state.join("artifacts"))
-                    .map_err(|_| ())?,
-                queue.clone(),
-                signer.public_key().to_vec(),
-                app_id,
-            )
-            .map_err(|_| ())?,
-        );
-        let broker = Arc::new(
-            GitHubInstallationBroker::new(
-                app_id,
-                get("--client-id")?.clone(),
-                &private_bytes(Path::new(get("--app-private-key-file")?), 16384)?,
-            )
-            .map_err(|_| ())?,
-        );
+        let open_storage =
+            || Storage::open(&state.join("app.sqlite"), &state.join("artifacts")).map_err(|_| ());
+        let queue = Arc::new(AppExecutionQueue::new(open_storage()?, app_id).map_err(|_| ())?);
+        let budget = Arc::new(AppRequestBudget::new(open_storage()?, app_id).map_err(|_| ())?);
+        let broker = GitHubInstallationBroker::new(
+            app_id,
+            get("--client-id")?.clone(),
+            &private_bytes(Path::new(get("--app-private-key-file")?), 16384)?,
+        )
+        .map_err(|_| ())?;
         let worker = Arc::new(
             SandboxPrWorker::new(
                 PathBuf::from(get("--python")?),
@@ -330,47 +334,94 @@ async fn run() -> Result<(), ()> {
             )
             .map_err(|_| ())?,
         );
-        let readback = Arc::new(HttpsReportReadback::new(report_origin.clone()).map_err(|_| ())?);
-        let dispatcher = Arc::new(
-            AppDispatcher::new(AppDispatchConfig {
-                budget: Arc::new(
-                    AppRequestBudget::new(
-                        Storage::open(&state.join("app.sqlite"), &state.join("artifacts"))
-                            .map_err(|_| ())?,
-                        app_id,
-                    )
-                    .map_err(|_| ())?,
-                ),
+        let (reports, dispatcher) = if let Some((installation_id, repository_id)) = checks_scope {
+            (
+                None,
+                AppDispatcher::new_checks_only(ChecksOnlyDispatchConfig {
+                    queue,
+                    budget,
+                    broker,
+                    worker,
+                    installation_id,
+                    repository_id,
+                })
+                .map_err(|_| ())?,
+            )
+        } else {
+            let report_origin = get("--report-origin")?.clone();
+            if report_origin.eq_ignore_ascii_case(get("--origin")?) {
+                return Err(());
+            }
+            let address: std::net::SocketAddr = get("--report-listen")?.parse().map_err(|_| ())?;
+            if !address.ip().is_loopback() || address.port() == 0 || address == listen {
+                return Err(());
+            }
+            let signer = Arc::new(
+                AppReceiptSigner::from_pkcs8(&private_bytes(
+                    Path::new(get("--report-signing-key-file")?),
+                    16384,
+                )?)
+                .map_err(|_| ())?,
+            );
+            let store = Arc::new(
+                AppReportStore::new(
+                    state.join("reports"),
+                    open_storage()?,
+                    queue.clone(),
+                    signer.public_key().to_vec(),
+                    app_id,
+                )
+                .map_err(|_| ())?,
+            );
+            let readback =
+                Arc::new(HttpsReportReadback::new(report_origin.clone()).map_err(|_| ())?);
+            let dispatcher = AppDispatcher::new(AppDispatchConfig {
+                budget,
                 queue,
                 inbox: inbox_handle,
-                broker,
+                broker: Arc::new(broker),
                 worker,
-                reports: reports.clone(),
+                reports: store.clone(),
                 readback,
                 signer,
                 report_origin,
             })
-            .map_err(|_| ())?,
-        );
-        runtime = Some((
-            report_listen,
-            app_report_router(reports),
-            dispatcher,
-            mode == "consented",
-        ));
+            .map_err(|_| ())?;
+            (Some((address, app_report_router(store))), dispatcher)
+        };
+        runtime = Some((reports, Arc::new(dispatcher), mode == "consented"));
     }
     app = app.route(
         "/",
         axum::routing::get(|| async { axum::response::Redirect::temporary("/github-app/setup") }),
     );
-    app=app.route("/workspace",axum::routing::get(||async{(axum::http::StatusCode::SERVICE_UNAVAILABLE,"This inactive setup host does not serve PR reports. Report delivery and activation are not configured.")}));
+    if checks_scope.is_some() {
+        app = app.route(
+            "/workspace",
+            axum::routing::get(|| async {
+                (
+                    axum::http::StatusCode::NOT_FOUND,
+                    "No hosted review workspace on this origin. Open the repository's Checks tab.",
+                )
+            }),
+        );
+    } else {
+        app=app.route("/workspace",axum::routing::get(||async{(axum::http::StatusCode::SERVICE_UNAVAILABLE,"This inactive setup host does not serve PR reports. Report delivery and activation are not configured.")}));
+    }
     let listener = tokio::net::TcpListener::bind(listen)
         .await
         .map_err(|_| ())?;
-    if let Some((address, report_app, dispatcher, run)) = runtime {
-        let report_listener = tokio::net::TcpListener::bind(address)
-            .await
-            .map_err(|_| ())?;
+    if let Some((reports, dispatcher, run)) = runtime {
+        let reports = if let Some((address, app)) = reports {
+            Some((
+                tokio::net::TcpListener::bind(address)
+                    .await
+                    .map_err(|_| ())?,
+                app,
+            ))
+        } else {
+            None
+        };
         let dispatch_task = if run {
             Some(tokio::spawn(async move {
                 loop {
@@ -390,7 +441,11 @@ async fn run() -> Result<(), ()> {
         eprintln!(
             "App host configured; dispatch requires consent and remains subject to operator mode"
         );
-        let result = tokio::select! {result=axum::serve(listener,app)=>result,result=axum::serve(report_listener,report_app)=>result};
+        let result = if let Some((report_listener, report_app)) = reports {
+            tokio::select! {result=axum::serve(listener,app)=>result,result=axum::serve(report_listener,report_app)=>result}
+        } else {
+            axum::serve(listener, app).await
+        };
         if let Some(task) = dispatch_task {
             task.abort();
         }

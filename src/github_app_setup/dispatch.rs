@@ -1,6 +1,8 @@
 //! Bounded host dispatch. No active grant means no GitHub request or source read.
 use super::*;
 use std::sync::Arc;
+pub const CHECKS_ONLY_ORIGIN: &str = "https://github.com";
+pub(super) const CHECKS_ONLY_TITLE: &str = "Architectural review · static evidence";
 #[derive(Debug, PartialEq, Eq)]
 pub enum DispatchOutcome {
     Inactive,
@@ -15,11 +17,20 @@ pub struct AppDispatcher {
     inbox: Option<Arc<AppWebhookInbox>>,
     broker: Arc<GitHubInstallationBroker>,
     worker: Arc<dyn AppPrWorker>,
-    reports: Arc<AppReportStore>,
-    readback: Arc<dyn AppReportReadback>,
-    signer: Arc<AppReceiptSigner>,
-    origin: String,
+    destination: Destination,
     admission: Mutex<()>,
+}
+enum Destination {
+    Reports {
+        store: Arc<AppReportStore>,
+        readback: Arc<dyn AppReportReadback>,
+        signer: Arc<AppReceiptSigner>,
+        origin: String,
+    },
+    Checks {
+        installation: i64,
+        repository: i64,
+    },
 }
 pub struct AppDispatchConfig {
     pub queue: Arc<AppExecutionQueue>,
@@ -32,19 +43,48 @@ pub struct AppDispatchConfig {
     pub signer: Arc<AppReceiptSigner>,
     pub report_origin: String,
 }
+pub struct ChecksOnlyDispatchConfig {
+    pub queue: Arc<AppExecutionQueue>,
+    pub budget: Arc<AppRequestBudget>,
+    pub broker: GitHubInstallationBroker,
+    pub worker: Arc<dyn AppPrWorker>,
+    pub installation_id: i64,
+    pub repository_id: i64,
+}
 impl AppDispatcher {
     pub fn new(config: AppDispatchConfig) -> Result<Self> {
         SetupConfig::new(1, "dispatch".into(), config.report_origin.clone())?;
+        if config.report_origin == CHECKS_ONLY_ORIGIN {
+            return Err(SetupError::Invalid);
+        }
         Ok(Self {
             queue: config.queue,
             budget: config.budget,
             inbox: config.inbox,
             broker: config.broker,
             worker: config.worker,
-            reports: config.reports,
-            readback: config.readback,
-            signer: config.signer,
-            origin: config.report_origin,
+            destination: Destination::Reports {
+                store: config.reports,
+                readback: config.readback,
+                signer: config.signer,
+                origin: config.report_origin,
+            },
+            admission: Mutex::new(()),
+        })
+    }
+    pub fn new_checks_only(config: ChecksOnlyDispatchConfig) -> Result<Self> {
+        let (installation, repository) = (config.installation_id, config.repository_id);
+        config.queue.checks_only_scope(installation, repository)?;
+        Ok(Self {
+            queue: config.queue,
+            budget: config.budget,
+            inbox: None,
+            broker: Arc::new(config.broker.restrict_to(installation, repository)),
+            worker: config.worker,
+            destination: Destination::Checks {
+                installation,
+                repository,
+            },
             admission: Mutex::new(()),
         })
     }
@@ -55,7 +95,17 @@ impl AppDispatcher {
             .admission
             .try_lock()
             .map_err(|_| SetupError::Capacity)?;
-        self.reports.maintain(2)?;
+        match &self.destination {
+            Destination::Reports { store, .. } => {
+                store.maintain(2)?;
+            }
+            Destination::Checks {
+                installation,
+                repository,
+            } => {
+                self.queue.checks_only_scope(*installation, *repository)?;
+            }
+        }
         if !self.queue.has_enabled_repository()? {
             return Ok(DispatchOutcome::Inactive);
         }
@@ -123,7 +173,7 @@ impl AppDispatcher {
         } else {
             None
         };
-        if lease.is_none() {
+        if lease.is_none() && matches!(self.destination, Destination::Reports { .. }) {
             if let Some(id) = self.queue.pending_delivery()?.first() {
                 self.queue.begin_delivery(id)?;
                 let result = self.deliver(id);
@@ -171,22 +221,37 @@ impl AppDispatcher {
             // The token-bearing session is discarded before entering the worker.
             drop(session);
             let bundle = self.worker.analyze(&request)?;
-            self.reports.stage_bytes(&bundle)?;
+            drop(request);
             let session = self
                 .broker
                 .session(lease.input.installation_id, &policy.repository)?;
-            self.queue.stage(
-                &lease,
-                &bundle,
-                &bundle.manifest.engine,
-                &self.origin,
-                &self.signer,
-                &session,
-            )?;
-            Ok(())
+            match &self.destination {
+                Destination::Reports {
+                    store,
+                    signer,
+                    origin,
+                    ..
+                } => {
+                    store.stage_bytes(&bundle)?;
+                    self.queue.stage(
+                        &lease,
+                        &bundle,
+                        &bundle.manifest.engine,
+                        origin,
+                        signer,
+                        &session,
+                    )?;
+                    Ok(DispatchOutcome::Analyzed)
+                }
+                Destination::Checks { .. } => {
+                    self.queue
+                        .complete_native_check(&lease, &bundle, &session, &session)?;
+                    Ok(DispatchOutcome::Delivered)
+                }
+            }
         })();
         match result {
-            Ok(()) => Ok(DispatchOutcome::Analyzed),
+            Ok(outcome) => Ok(outcome),
             Err(e) => {
                 let _ = self.queue.fail(
                     &lease,
@@ -231,25 +296,32 @@ impl AppDispatcher {
         result
     }
     fn deliver(&self, id: &str) -> Result<()> {
-        let (input, policy) = self
-            .queue
-            .delivery_configuration(id, self.signer.public_key())?;
+        let Destination::Reports {
+            store,
+            readback,
+            signer,
+            ..
+        } = &self.destination
+        else {
+            return Err(SetupError::Denied);
+        };
+        let (input, policy) = self.queue.delivery_configuration(id, signer.public_key())?;
         self.budget.reserve(input.installation_id, id, 32, false)?;
         let _requests = self.broker.begin_pass(32)?;
         let session = self
             .broker
             .session(input.installation_id, &policy.repository)?;
-        self.reports.expose(id, &session)?;
-        let receipt = self.queue.intent(id, self.signer.public_key())?;
+        store.expose(id, &session)?;
+        let receipt = self.queue.intent(id, signer.public_key())?;
         drop(session);
-        let bundle = self.readback.readback(&receipt)?;
+        let bundle = readback.readback(&receipt)?;
         let session = self
             .broker
             .session(input.installation_id, &policy.repository)?;
         self.queue
-            .confirm_readback(id, self.signer.public_key(), &bundle, &session)?;
+            .confirm_readback(id, signer.public_key(), &bundle, &session)?;
         self.queue
-            .deliver(id, self.signer.public_key(), &session, &session)?;
+            .deliver(id, signer.public_key(), &session, &session)?;
         Ok(())
     }
 }
