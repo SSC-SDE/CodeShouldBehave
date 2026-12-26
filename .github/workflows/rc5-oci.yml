@@ -1,0 +1,63 @@
+name: RC5 native OCI qualification
+on:
+  push:
+    branches: [qa/rc5-oci-202612]
+permissions:
+  contents: read
+concurrency:
+  group: rc5-oci-202612
+  cancel-in-progress: false
+jobs:
+  native-oci:
+    if: github.repository == 'SSC-SDE/CodeShouldBehave' && github.ref == 'refs/heads/qa/rc5-oci-202612' && !github.event.repository.private
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            arch: amd64
+            machine: x86_64
+            rust: sha256:77b6339cdb0832ad483e0d6389c4c6df605568e9c2f1a14fe76dd3b3cd3cd023
+            alpine: sha256:2d8a11041a92082ba21e364dec73559ce44f1de69b60fa68315f6d3774e59117
+          - runner: ubuntu-22.04-arm
+            arch: arm64
+            machine: aarch64
+            rust: sha256:c46257a5086c247e6cf7f47f0b1bfd6829b0487f60ba421e09dc869a1cf8854e
+            alpine: sha256:e77b401c86e6d0651b12ca45dea812bdf6ffca3b6e16662b7c116180e56ec9f7
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 16
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Acquire pinned public inputs then build and qualify inside a disconnected namespace
+        shell: bash
+        env:
+          ARCH: ${{ matrix.arch }}
+          MACHINE: ${{ matrix.machine }}
+          RUST_BASE: ${{ matrix.rust }}
+          ALPINE_BASE: ${{ matrix.alpine }}
+        run: |
+          set -euo pipefail
+          pin=34727978fa72bac19cadc61161115e710c9b14d5
+          git fetch --no-tags --depth=1 origin "$pin"
+          git cat-file -e "$pin^{commit}"
+          bash .github/release-tools/native-oci.sh "$RUNNER_TEMP/csb-oci" "$pin" "$ARCH" "$MACHINE" "$RUST_BASE" "$ALPINE_BASE"
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: ${{ runner.temp }}/csb-oci/dist/csb-oci-*.tar.gz
+      - name: Export qualified OCI archive through bounded logs only
+        shell: bash
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          p="$RUNNER_TEMP/csb-oci/dist/csb-oci-$ARCH.tar.gz"
+          [[ -f $p && $(stat -c %s "$p") -le 15728640 ]]
+          printf 'CSB_OCI_%s_SHA256 %s\n' "$ARCH" "$(sha256sum "$p" | cut -d ' ' -f1)"
+          base64 -w 1536 "$p" | sed "s/^/CSB_OCI_${ARCH}_CHUNK /"
+          printf '\nCSB_OCI_%s_END\n' "$ARCH"
