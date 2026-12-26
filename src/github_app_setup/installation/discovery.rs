@@ -23,9 +23,8 @@ impl InstallationSession<'_> {
             .map_err(|_| SetupError::Capacity)?;
         self.credential.check(super::super::now()?)?;
         let prefix = format!("/repos/{}/{}", self.owner, self.name);
-        let repo = self
-            .broker
-            .request("GET", &prefix, &self.credential.token, None)?;
+        let token = self.broker.repo_read_token(&self.credential);
+        let repo = self.broker.request("GET", &prefix, token, None)?;
         if repo["id"].as_i64() != Some(self.credential.repository)
             || repo["private"].as_bool() != Some(false)
             || repo["archived"].as_bool() != Some(false)
@@ -35,7 +34,7 @@ impl InstallationSession<'_> {
         let value = self.broker.request(
             "GET",
             &format!("{prefix}/pulls?state=open&sort=created&direction=asc&per_page={DISCOVERY_PAGE_SIZE}&page={page}"),
-            &self.credential.token,
+            token,
             None,
         )?;
         let result = parse_page(&value, self.credential.repository)?;

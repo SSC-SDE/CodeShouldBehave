@@ -32,11 +32,7 @@ impl InstallationSession<'_> {
         // object reads. If repository visibility changes mid-fetch, GitHub
         // itself refuses access to private objects rather than relying on a
         // check made earlier in this pass.
-        let token = if self.broker.repository_boundary.is_some() {
-            ""
-        } else {
-            &self.credential.token
-        };
+        let token = self.broker.repo_read_token(&self.credential);
         let mut get = |path: String| -> Result<Value> {
             self.credential.check(super::super::now()?)?;
             if calls >= 70 || start.elapsed() > Duration::from_secs(45) {

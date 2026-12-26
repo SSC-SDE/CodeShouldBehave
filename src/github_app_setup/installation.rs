@@ -348,6 +348,15 @@ impl GitHubInstallationBroker {
             expires: (at + 60).min(expiry - 30),
         })
     }
+    // Keep public acquisition physically separate from installation authority.
+    // The compare response may include patches even when only its merge base is used.
+    fn repo_read_token<'a>(&self, credential: &'a InstallationCredential) -> &'a str {
+        if self.repository_boundary.is_some() {
+            ""
+        } else {
+            &credential.token
+        }
+    }
     /// Fresh PR and merge-base data, never webhook-supplied revisions. Fork analysis
     /// is deferred until the scoped fork-object adapter is separately qualified.
     pub fn current_pr(
@@ -366,19 +375,15 @@ impl GitHubInstallationBroker {
         }
         credential.check(super::now()?)?;
         let prefix = format!("/repos/{owner}/{name}");
-        let repo = self.request("GET", &prefix, &credential.token, None)?;
+        let token = self.repo_read_token(credential);
+        let repo = self.request("GET", &prefix, token, None)?;
         if repo["id"].as_i64() != Some(credential.repository)
             || repo["private"].as_bool() != Some(false)
             || repo["archived"].as_bool() != Some(false)
         {
             return Err(SetupError::Denied);
         }
-        let pr = self.request(
-            "GET",
-            &format!("{prefix}/pulls/{number}"),
-            &credential.token,
-            None,
-        )?;
+        let pr = self.request("GET", &format!("{prefix}/pulls/{number}"), token, None)?;
         if pr["number"].as_i64() != Some(number)
             || pr["base"]["repo"]["id"].as_i64() != Some(credential.repository)
             || pr["head"]["repo"]["id"].as_i64() != Some(credential.repository)
@@ -396,7 +401,7 @@ impl GitHubInstallationBroker {
         let compare = self.request(
             "GET",
             &format!("{prefix}/compare/{base}...{head}?per_page=1"),
-            &credential.token,
+            token,
             None,
         )?;
         if oid(&compare["base_commit"]["sha"])? != base {

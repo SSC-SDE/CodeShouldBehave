@@ -77,7 +77,7 @@ impl Transport for Https {
                     .map_err(|_| SetupError::Authentication)?;
                 auth.set_sensitive(true);
                 request = request.header("Authorization", auth);
-            } else if !blob_path(r.path) {
+            } else if !blob_path(r.path) && !metadata_path(r.path) {
                 return Err(SetupError::Authentication);
             }
             request
@@ -412,16 +412,33 @@ impl GitHubSetupProvider for GitHubWebProvider {
         {
             return Err(SetupError::Authentication);
         }
+        if self
+            .repository_boundary
+            .is_some_and(|ids| ids != (repository.installation_id, repository.repository_id))
+        {
+            return Err(SetupError::Denied);
+        }
         let _permit = self.permit()?;
         let mut pass = Pass::new(self.transport.as_ref());
+        let mut read = |path: &str| {
+            pass.request(ProviderRequest {
+                path,
+                token: self
+                    .repository_boundary
+                    .is_none()
+                    .then(|| credential.token()),
+                form: None,
+            })
+        };
         let root = format!("/repos/{}/{}", repository.owner, repository.name);
-        let metadata = pass.get(&root, credential.token())?;
+        let metadata = read(&root)?;
         if id(&metadata, "id")? != repository.repository_id
             || metadata.get("private").and_then(Value::as_bool) != Some(false)
-            || metadata
-                .pointer("/permissions/admin")
-                .and_then(Value::as_bool)
-                != Some(true)
+            || (self.repository_boundary.is_none()
+                && metadata
+                    .pointer("/permissions/admin")
+                    .and_then(Value::as_bool)
+                    != Some(true))
         {
             return Err(SetupError::Denied);
         }
@@ -432,10 +449,7 @@ impl GitHubSetupProvider for GitHubWebProvider {
             .ok_or(SetupError::Unavailable)?;
         // Git reference and Git commit APIs return metadata, unlike the ordinary
         // commits endpoint which can include file patches. Never request blobs.
-        let reference = pass.get(
-            &format!("{root}/git/ref/heads/{}", encode(branch)),
-            credential.token(),
-        )?;
+        let reference = read(&format!("{root}/git/ref/heads/{}", encode(branch)))?;
         if reference.pointer("/object/type").and_then(Value::as_str) != Some("commit") {
             return Err(SetupError::Unavailable);
         }
@@ -444,7 +458,7 @@ impl GitHubSetupProvider for GitHubWebProvider {
             .and_then(Value::as_str)
             .filter(|s| scope::oid(s))
             .ok_or(SetupError::Unavailable)?;
-        let commit_data = pass.get(&format!("{root}/git/commits/{commit}"), credential.token())?;
+        let commit_data = read(&format!("{root}/git/commits/{commit}"))?;
         if commit_data.get("sha").and_then(Value::as_str) != Some(commit) {
             return Err(SetupError::Unavailable);
         }
@@ -453,10 +467,7 @@ impl GitHubSetupProvider for GitHubWebProvider {
             .and_then(Value::as_str)
             .filter(|s| scope::oid(s))
             .ok_or(SetupError::Unavailable)?;
-        let tree_data = pass.get(
-            &format!("{root}/git/trees/{tree}?recursive=1"),
-            credential.token(),
-        )?;
+        let tree_data = read(&format!("{root}/git/trees/{tree}?recursive=1"))?;
         if tree_data.get("sha").and_then(Value::as_str) != Some(tree)
             || tree_data.get("truncated").and_then(Value::as_bool) != Some(false)
         {

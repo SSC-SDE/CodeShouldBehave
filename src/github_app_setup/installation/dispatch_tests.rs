@@ -31,7 +31,10 @@ impl Transport for Arc<Api> {
     ) -> Result<Value> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let object_request = path.starts_with("/repos/fixture/app/git/");
-        assert_eq!(token.is_empty(), self.native && object_request);
+        let public_read = method == "GET"
+            && path.starts_with("/repos/fixture/app")
+            && !path.contains("/check-runs");
+        assert_eq!(token.is_empty(), self.native && public_read);
         if object_request && self.visibility_lost.load(Ordering::SeqCst) {
             return Err(SetupError::Denied);
         }
