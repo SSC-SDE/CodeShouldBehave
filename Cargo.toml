@@ -1,6 +1,6 @@
 [package]
 name = "flowdiff"
-version = "0.2.0-rc.4"
+version = "0.2.0-rc.5"
 edition = "2024"
 rust-version = "1.87"
 description = "Lightweight local behavioral Git review with flowchart diffs"

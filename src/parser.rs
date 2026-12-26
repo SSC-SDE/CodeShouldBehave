@@ -305,16 +305,48 @@ mod tests {
             &crate::core::Cancellation::default(),
         )
         .unwrap();
-        assert_eq!(parsed.symbols.len(), 2);
-        assert_ne!(parsed.symbols[0].stable_key, parsed.symbols[1].stable_key);
-        assert_ne!(
-            parsed.symbols[0].correspondence_key,
-            parsed.symbols[1].correspondence_key
+        assert_eq!(parsed.symbols.len(), 5);
+        assert_eq!(
+            parsed
+                .symbols
+                .iter()
+                .map(|symbol| (
+                    symbol.kind.as_str(),
+                    symbol.name.as_str(),
+                    symbol.span.start_line,
+                ))
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from([
+                ("use_declaration", "crate::client::send", 1),
+                ("mod_item", "a", 2),
+                ("mod_item", "b", 3),
+                ("function_item", "run", 2),
+                ("function_item", "run", 3),
+            ])
         );
+        let functions = parsed
+            .symbols
+            .iter()
+            .filter(|symbol| symbol.kind == "function_item")
+            .collect::<Vec<_>>();
+        assert_ne!(functions[0].stable_key, functions[1].stable_key);
+        assert_eq!(
+            functions
+                .iter()
+                .map(|symbol| symbol.correspondence_key.as_str())
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from([
+                "src/lib.rs:a:function_item:run",
+                "src/lib.rs:b:function_item:run",
+            ])
+        );
+        assert_eq!(parsed.definitions, BTreeSet::from(["run".into()]));
         assert_eq!(parsed.calls, BTreeSet::from(["send".into()]));
         assert_eq!(parsed.references.len(), 2);
-        assert_eq!(parsed.imports.len(), 1);
-        assert_eq!(parsed.symbols[0].span.start_line, 2);
+        assert_eq!(
+            parsed.imports,
+            BTreeSet::from(["use crate::client::send;".into()])
+        );
     }
 
     #[test]
