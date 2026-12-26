@@ -1,0 +1,59 @@
+name: RC5 native CLI qualification
+on:
+  push:
+    branches: [qa/rc5-native-202612]
+permissions:
+  contents: read
+concurrency:
+  group: rc5-native-202612
+  cancel-in-progress: false
+env:
+  SOURCE_COMMIT: 34727978fa72bac19cadc61161115e710c9b14d5
+  CARGO_TERM_COLOR: never
+jobs:
+  native-cli:
+    if: github.repository == 'SSC-SDE/CodeShouldBehave' && github.ref == 'refs/heads/qa/rc5-native-202612' && !github.event.repository.private
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-22.04, arch: x86_64 }
+          - { runner: ubuntu-22.04-arm, arch: aarch64 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 12
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: ops
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.SOURCE_COMMIT }}
+          path: source
+          persist-credentials: false
+      - name: Acquire public locked inputs; qualify in a private network namespace
+        shell: bash
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: bash ops/.github/release-tools/native-cli.sh "$GITHUB_WORKSPACE/source" "$RUNNER_TEMP/csb-native" "$SOURCE_COMMIT" "$ARCH"
+      - name: Sign the exact packaged bytes
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: ${{ runner.temp }}/csb-native/dist/*.tar.gz
+      - name: Export through bounded public job logs, not metered artifact storage
+        shell: bash
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/csb-native/dist"
+          archive="$dir/csb-v0.2.0-rc.5-$ARCH-unknown-linux-gnu.tar.gz"
+          [[ -f $archive && $(stat -c %s "$archive") -le 8388608 ]]
+          digest=$(sha256sum "$archive" | cut -d ' ' -f1)
+          echo "CSB_ARCHIVE_${ARCH}_SHA256 $digest"
+          base64 -w 1536 "$archive" | sed -e "s/^/CSB_ARCHIVE_${ARCH}_CHUNK /"
+          printf '\nCSB_ARCHIVE_%s_END\n' "$ARCH"
