@@ -9,9 +9,13 @@ pin=34727978fa72bac19cadc61161115e710c9b14d5
 builder=c3332b229a33d36238273e4b34cb2851e8f8da0c
 stable=sha256:df3f592939a97bc0a4f751bc55333097b543f623f16426993d076ec3f4b282fb
 [[ ${GITHUB_REPOSITORY:?} == "$repo" && ${GITHUB_REF:?} == refs/heads/qa/rc5-oci-publish-202612 && ! -e $work ]]
-mkdir -p "$work/docker"
-export DOCKER_CONFIG="$work/docker"
+mkdir -p "$work/home"
 cd "$work"
+curl -q -fsSL --proto '=https' --max-time 20 \
+  https://github.com/oras-project/oras/releases/download/v1.3.0/oras_1.3.0_linux_amd64.tar.gz -o oras.tgz
+printf '%s  %s\n' 6cdc692f929100feb08aa8de584d02f7bcc30ec7d88bc2adc2054d782db57c64 oras.tgz | sha256sum -c -
+tar -xOzf oras.tgz oras > oras
+chmod 0700 oras
 release=$(gh api --method GET "repos/$repo/releases/tags/$tag")
 [[ $(jq -er 'select(.prerelease and (.draft|not))|.target_commitish' <<< "$release") == "$pin" ]]
 [[ $(gh api --method GET "repos/$repo/git/ref/tags/$tag" --jq .object.sha) == "$pin" ]]
@@ -35,21 +39,27 @@ fetch() {
 }
 [[ $(fetch latest stable-before.json) == 200 && sha256:$(sha256sum stable-before.json | cut -d ' ' -f1) == "$stable" ]]
 [[ $(fetch "$tag" tag-before.json) == 404 ]]
-printf '%s' "${GH_TOKEN:?}" | skopeo login --authfile "$work/auth.json" --username "$GITHUB_ACTOR" --password-stdin ghcr.io
-printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+printf '%s' "${GH_TOKEN:?}" | ./oras login --registry-config "$work/auth.json" --username "$GITHUB_ACTOR" --password-stdin ghcr.io
 unset GH_TOKEN
-trap 'docker logout ghcr.io >/dev/null 2>&1 || :; skopeo logout --authfile "$work/auth.json" ghcr.io >/dev/null 2>&1 || :' EXIT
+trap 'rm -f -- "$work/auth.json"' EXIT
 for a in amd64 arm64; do
-  skopeo copy --authfile "$work/auth.json" --preserve-digests "oci-archive:$work/$a.oci.tar" "docker://$image@${manifest[$a]}"
+  ./oras cp --to-registry-config "$work/auth.json" --from-oci-layout \
+    "$work/$a.oci.tar@${manifest[$a]}" "$image@${manifest[$a]}"
 done
+jq -cn --arg amd64 "${manifest[amd64]}" --arg arm64 "${manifest[arm64]}" \
+  --argjson amd_size "$(stat -c %s amd64.manifest.json)" --argjson arm_size "$(stat -c %s arm64.manifest.json)" '
+  def platform($arch; $digest; $size):
+    {mediaType:"application/vnd.oci.image.manifest.v1+json",digest:$digest,size:$size,platform:{os:"linux",architecture:$arch}};
+  {schemaVersion:2,mediaType:"application/vnd.oci.image.index.v1+json",
+   manifests:[platform("amd64";$amd64;$amd_size),platform("arm64";$arm64;$arm_size)]}' > proposed-index.json
+index=sha256:$(sha256sum proposed-index.json | cut -d ' ' -f1)
 [[ $(fetch "$tag" tag-before-index.json) == 404 ]]
-docker buildx imagetools create --tag "$image:$tag" "$image@${manifest[amd64]}" "$image@${manifest[arm64]}"
-[[ $(fetch "$tag" index.json) == 200 ]]
-index=sha256:$(sha256sum index.json | cut -d ' ' -f1)
+./oras manifest push --registry-config "$work/auth.json" --media-type application/vnd.oci.image.index.v1+json "$image:$tag" proposed-index.json
+[[ $(fetch "$tag" index.json) == 200 ]]; cmp proposed-index.json index.json
 jq -e --arg amd64 "${manifest[amd64]}" --arg arm64 "${manifest[arm64]}" '
   (.manifests|length)==2 and ([.manifests[]|select(.platform.os=="linux")|[.platform.architecture,.digest]]|sort)==[["amd64",$amd64],["arm64",$arm64]]' index.json >/dev/null
 [[ $(fetch "$index" index-by-digest.json) == 200 ]]; cmp index.json index-by-digest.json
-skopeo copy --all --preserve-digests "docker://$image@$index" "oci:$work/registry-readback:verified"
+HOME="$work/home" ./oras cp --to-oci-layout "$image@$index" "$work/registry-readback:verified"
 for a in amd64 arm64; do f="$work/registry-readback/blobs/sha256/${manifest[$a]#sha256:}"; cmp "$f" "$a.manifest.json"; done
 [[ $(fetch latest stable-after.json) == 200 ]]; cmp stable-before.json stable-after.json
 printf 'digest=%s\n' "$index" >> "$GITHUB_OUTPUT"
