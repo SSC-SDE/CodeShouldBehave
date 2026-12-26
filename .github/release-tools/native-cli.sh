@@ -9,9 +9,10 @@ if [[ ${1:-} != --offline ]]; then
   [[ $(git -C "$src" rev-parse HEAD) == "$sha" && ! -e $work ]]
   mkdir -p "$work"/{home,tmp,cargo,rustup,dist}
   probe=$(command -v ip)
+  entry=$(realpath "$0")
   rustup_cli=$(command -v rustup)
   py=$(command -v python3)
-  if ! "$py" -c 'import tomllib'; then
+  if ! "$py" -c 'import tomllib' 2>/dev/null; then
     for candidate in "$RUNNER_TOOL_CACHE"/Python/3.1[1-4].*/*/bin/python3; do
       if [[ -x "$candidate" ]] && "$candidate" -c 'import tomllib'; then py=$candidate; break; fi
     done
@@ -31,7 +32,7 @@ if [[ ${1:-} != --offline ]]; then
     CARGO_HOME="$work/cargo" CARGO_TARGET_DIR="$work/target" CARGO_NET_OFFLINE=true CARGO_TERM_COLOR=never \
     CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=4 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
     GIT_ALLOW_PROTOCOL=file CSB_SOURCE_COMMIT="$sha" LC_ALL=C \
-    /bin/bash "$0" --offline "$src" "$work" "$sha" "$arch" "$hostns" "$py" "$probe"
+    /bin/bash "$entry" --offline "$src" "$work" "$sha" "$arch" "$hostns" "$py" "$probe"
   exit
 fi
 shift
