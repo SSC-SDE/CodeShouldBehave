@@ -27,6 +27,10 @@ name = "csb"
 path = "src/bin/csb.rs"
 
 [[bin]]
+name = "csb-mcp"
+path = "src/bin/csb_mcp.rs"
+
+[[bin]]
 name = "csb-public-report"
 path = "src/bin/csb_public_report.rs"
 required-features = ["server"]

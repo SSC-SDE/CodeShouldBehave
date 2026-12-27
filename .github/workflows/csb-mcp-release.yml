@@ -1,0 +1,57 @@
+name: MCP release qualification
+
+on:
+  push:
+    branches: [release/csb-mcp-v0.1.0]
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            target: aarch64-apple-darwin
+          - runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+    env:
+      TARGET: ${{ matrix.target }}
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - name: Build on the native platform
+        shell: bash
+        run: |
+          rustup toolchain install 1.96.0 --profile minimal --no-self-update
+          rustc +1.96.0 -vV | grep -Fx "host: $TARGET"
+          cargo +1.96.0 build --locked --release --bin csb-mcp
+      - name: Package and test the installed binary
+        shell: bash
+        run: |
+          mkdir -p package dist installed
+          cp target/release/csb-mcp LICENSE THIRD_PARTY_NOTICES.md package/
+          cp -R licenses package/
+          cp docs/MCP_USAGE.md package/INSTALL.md
+          git rev-parse HEAD > package/SOURCE_COMMIT
+          archive="csb-mcp-v0.1.0-$TARGET.tar.gz"
+          tar -czf "dist/$archive" -C package .
+          tar -xzf "dist/$archive" -C installed
+          "$PWD/installed/csb-mcp" --version | grep -Fx 'csb-mcp 0.1.0 (engine 0.2.0-rc.5)'
+          CSB_MCP_TEST_EXE="$PWD/installed/csb-mcp" cargo +1.96.0 test --locked --release --test csb_mcp
+          (cd dist && shasum -a 256 "$archive" > "$archive.sha256")
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: csb-mcp-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7

@@ -68,6 +68,12 @@ The progress tracker and evidence records remain the source of truth for
 completion; planned features are not usable merely because they appear in the
 implementation plan.
 
+## Coding-agent integration
+
+`csb-mcp` is a separate experimental local stdio server. It gives an agent a
+four-line architecture brief and can generate the interactive A2 storyboard on
+request. See [MCP installation and privacy](docs/MCP_USAGE.md).
+
 ## Run
 
 Requires Rust 1.87+ and Git on your PATH. Build with your trusted Rust toolchain:
