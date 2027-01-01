@@ -1,0 +1,55 @@
+name: RC6 native CLI qualification
+on:
+  push:
+    branches: [qa/rc6-native-202701]
+permissions:
+  contents: read
+concurrency:
+  group: rc6-native-202701
+  cancel-in-progress: false
+env:
+  SOURCE_COMMIT: 5a824b9ebbec8ec5c6f4b05af8c4613f6fa0bd43
+  CARGO_TERM_COLOR: never
+jobs:
+  native-cli:
+    if: github.repository == 'SSC-SDE/CodeShouldBehave' && github.ref == 'refs/heads/qa/rc6-native-202701' && !github.event.repository.private
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-22.04, arch: x86_64 }
+          - { runner: ubuntu-22.04-arm, arch: aarch64 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 12
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: ops
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.SOURCE_COMMIT }}
+          path: source
+          persist-credentials: false
+      - name: Acquire public locked inputs; qualify in a private network namespace
+        shell: bash
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: bash ops/.github/release-tools/native-cli.sh "$GITHUB_WORKSPACE/source" "$RUNNER_TEMP/csb-native" "$SOURCE_COMMIT" "$ARCH"
+      - name: Sign the exact packaged bytes
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: ${{ runner.temp }}/csb-native/dist/*.tar.gz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: rc6-native-${{ matrix.arch }}
+          path: |
+            ${{ runner.temp }}/csb-native/dist/*.tar.gz
+            ${{ runner.temp }}/csb-native/dist/report.html
+          if-no-files-found: error
+          retention-days: 2
+          compression-level: 0
