@@ -3,9 +3,20 @@
 [![GitHub Marketplace](https://img.shields.io/badge/GitHub%20Marketplace-Architecture%20Review-6f42c1?logo=github)](https://github.com/marketplace/actions/codeshouldbehave-architecture-review)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Review how a pull request changes a Rust workspace's architecture and local
-behavior. CodeShouldBehave produces a deterministic, hash-verified HLD/LLD
-report with exact baseline/proposal source, without executing reviewed code.
+See what changed in a Rust pull request, how it affects callers and what to
+review first. CodeShouldBehave compares committed source without running it.
+
+## Design and feature checkpoint
+
+| Where you review | Version | What you get |
+| --- | --- | --- |
+| [GitHub Actions](https://github.com/SSC-SDE/CodeShouldBehave-Action/releases/tag/v0.2.0) | `v0.2.0` | A concise job summary with expandable details |
+| [Linux CLI](https://github.com/SSC-SDE/CodeShouldBehave/releases/tag/v0.2.0-rc.6) | `v0.2.0-rc.6` | A self-contained interactive report |
+| [Docker](https://github.com/SSC-SDE/CodeShouldBehave/pkgs/container/csb) | `v0.2.0-rc.6` | The same interactive report on Linux AMD64 and ARM64 |
+
+Both views separate **Build time** from **Runtime** and show **Coverage and
+provenance**. A new early return before the same direct Rust call can be shown
+as a before/after sequence. These are source comparisons, not runtime traces.
 
 ## Review pull requests in GitHub
 
@@ -27,22 +38,20 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 6
     steps:
-      - uses: SSC-SDE/CodeShouldBehave-Action@ba32727b6a311d99e41972381a73e8fa8a0496c6 # v0.1.0
+      - uses: SSC-SDE/CodeShouldBehave-Action@e325e73e8d85a17cb389639cfbbadd535558ce59 # v0.2.0
 ```
 
-Open the PR's **Checks** tab, select the workflow, and open **Summary**. The
-Action compares the exact base and head, and shows before/after components,
-dependency candidates, inferred behaviour and analysis gaps. It needs no
-checkout, repository secrets, write permissions, Pages setup, or hosted backend.
-Linux AMD64 and ARM64 were verified. The initial Action supports public,
-same-repository Rust PRs; forks and private repositories are skipped. Findings
-are advisory, not verified runtime behaviour; processing failures fail the job.
+Open **Checks → Architecture review → Summary**. Start with the main change
+and review question. Expand the optimistic or pessimistic perspective, sequence
+diagram, input comparison or architecture details when available. Coverage gaps
+stay visible. [See a real workflow summary](https://github.com/SSC-SDE/CodeShouldBehave-Action/actions/runs/53188788883)
+(sign in to GitHub).
 
-[Action release](https://github.com/SSC-SDE/CodeShouldBehave-Action/releases/tag/v0.1.0) ·
-[Example review screenshot](https://github.com/SSC-SDE/CodeShouldBehave-Action/releases/download/v0.1.0/csb-marketplace-action-review.png) ·
-[RC5 Linux CLI](https://github.com/SSC-SDE/CodeShouldBehave/releases/tag/v0.2.0-rc.5) ·
-[RC5 container](https://github.com/SSC-SDE/CodeShouldBehave/pkgs/container/csb) ·
-[Synthetic A2 demo](https://ssc-sde.github.io/csb-a2-demo/)
+The Action compares the exact base and head of public, same-repository Rust PRs.
+It skips forks and private repositories. Findings are advisory; processing
+failures fail the job. No checkout, secrets, write permissions or hosting are
+required. The default link compares commits. Use [report-url](https://github.com/SSC-SDE/CodeShouldBehave-Action#reading-the-summary)
+only if you already host a report for that revision.
 
 The [legacy report-publishing Action](https://github.com/marketplace/actions/codeshouldbehave-review)
 remains available for existing workflows. It is a separate integration that can
@@ -107,27 +116,46 @@ and [image provenance](docs/PUBLIC_MVP_USAGE.md#public-landing-page).
 
 ## Run locally
 
-The `csb` CLI compares two exact commits and writes a self-contained review
-site. It needs no GitHub App, token, telemetry or network access, and it never
-executes reviewed code.
+Download the [Linux CLI and checksums](https://github.com/SSC-SDE/CodeShouldBehave/releases/tag/v0.2.0-rc.6)
+for AMD64 or ARM64. Verify the archive, extract it and put `csb` on your `PATH`.
+From a clean Git checkout with at least two commits:
 
 ```sh
-csb review --repo . --base "$(git rev-parse HEAD~1)" --head "$(git rev-parse HEAD)" --out-dir review/ --design auto
-csb serve --dir review/ --open
+csb version
+csb review --repo . --base "$(git rev-parse HEAD~1)" --head "$(git rev-parse HEAD)" --out-dir review/
 csb verify --dir review/
+csb serve --dir review/ --open
 ```
 
-`--design auto` adds provisional HLD/LLD derived from the committed Cargo
-workspace. Optional advisory AI (`csb explain`) can then explain one boundary
-with local Ollama or an OpenAI-compatible endpoint; preview is the default and
-`--send` is explicit. See [`docs/AI_USAGE.md`](docs/AI_USAGE.md).
+Use a new or empty output directory. Exit code `1` from `csb review` means
+coverage is incomplete. Open the report to see what could not be analysed.
 
-Container: `docker run --rm ghcr.io/ssc-sde/csb:v0.6.0 --help`.
-CI templates for GitHub Actions, GitLab and Bitbucket live in
-[`templates/csb-ci/`](templates/csb-ci/). Full reference:
-[`docs/CLI_USAGE.md`](docs/CLI_USAGE.md).
+### Docker
 
-## Reviewer journey
+Use the explicit release candidate tag, not `latest`:
+
+```sh
+docker run --rm ghcr.io/ssc-sde/csb:v0.2.0-rc.6 version
+```
+
+For a reproducible pull, use the multi-platform image digest:
+
+```sh
+docker pull ghcr.io/ssc-sde/csb@sha256:a04f547c4e765174ab1142dfe48a46207b607fcb37b335c34f389512c75d3970
+```
+
+### Interactive report
+
+Regenerate existing reports with RC6 to see the new design. Local reviews
+support up to 1,000 changed files within the engine's size limits.
+
+- Browse the sequence carousel in **Side by side**, **Shared lanes** or **Walkthrough**.
+- Switch between **Balanced**, **Optimistic** and **Pessimistic** questions without changing the findings.
+- Choose **Tide**, **Signal**, **Bloom** or **Blueprint** under **Themes** without losing your place.
+
+The hosted workspace below is a separate interface.
+
+## Hosted workspace reviewer journey
 
 1. After repository activation, open **CodeShouldBehave / Architecture** on the
    PR revision, then **Open CodeShouldBehave report** in its summary. GitHub may
@@ -145,7 +173,7 @@ CI templates for GitHub Actions, GitLab and Bitbucket live in
 6. Review gaps before drawing a conclusion. Missing/deferred detail cannot be
    requested from a hidden native server; it needs another authorized analysis.
 
-## Workspace appearance
+## Hosted workspace appearance
 
 **Profile / Settings** offers independent Standard and Focus layouts, selectable
 sections, panel ordering/sizing, presentation filters and application themes:
