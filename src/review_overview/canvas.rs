@@ -8,9 +8,6 @@ use crate::{
 };
 use std::fmt::Write;
 
-const SCOPE: &str =
-    "<button type='button' class='link' data-scope>Coverage &amp; provenance ↗</button>";
-
 fn reference(out: &mut String, fact: &Finding, label: &str) {
     let _ = write!(
         out,
@@ -20,11 +17,11 @@ fn reference(out: &mut String, fact: &Finding, label: &str) {
     );
 }
 
-fn plate(out: &mut String, pairs: &[Pair<'_>]) {
+pub(super) fn plate(out: &mut String, pairs: &[Pair<'_>]) {
     if pairs.is_empty() {
         return;
     }
-    out.push_str("<figure class='plate' aria-label='Before and proposal'><div class='duo plateHead'><h3>Before</h3><h3>Proposal</h3></div>");
+    out.push_str("<details class='comparison'><summary>Compare source</summary><figure class='plate' aria-label='Before and after'><div class='duo plateHead'><h3>Before</h3><h3>After</h3></div>");
     for (i, pair) in pairs.iter().enumerate() {
         let candidate = pair.label == "Candidate declaration";
         let first = if i == 0 { "first" } else { "" };
@@ -51,7 +48,7 @@ fn plate(out: &mut String, pairs: &[Pair<'_>]) {
             let (class, label) = if index == 0 {
                 ("", "Before")
             } else {
-                ("after", "Proposal")
+                ("after", "After")
             };
             let changed = if index == 1 && side.term != pair.sides[0].term {
                 "changed"
@@ -60,7 +57,7 @@ fn plate(out: &mut String, pairs: &[Pair<'_>]) {
             };
             let _ = write!(
                 out,
-                "<span class='portion {class}'><span class='sr'>{label}: </span><span class='kicker'>{}<span class='sign' aria-hidden='true'></span></span><span class='term {changed}'><code>{}</code></span>",
+                "<span class='portion {class}'><span class='sr'>{label}: {}</span><span class='kicker' aria-hidden='true'><span class='side-label'>{label}</span><span class='sign'></span></span><span class='term {changed}'><code>{}</code></span>",
                 pair.label,
                 esc(&side.term)
             );
@@ -89,7 +86,7 @@ fn plate(out: &mut String, pairs: &[Pair<'_>]) {
             let (class, label) = if index == 0 {
                 ("", "Before")
             } else {
-                ("afterSource", "Proposal")
+                ("afterSource", "After")
             };
             let _ = write!(out, "<div class='pin {class}'><h4>{label}");
             if let Some(pin) = side.pin {
@@ -122,52 +119,56 @@ fn plate(out: &mut String, pairs: &[Pair<'_>]) {
             }
             out.push_str("</div>");
         }
-        let _ = write!(
-            out,
-            "</div><div class='legend'><p class='fine'>{}</p><div class='actions'>",
-            pair.note
-        );
+        out.push_str("</div><div class='legend'>");
+        if !pair.note.is_empty() {
+            let _ = write!(out, "<p>{}</p>", pair.note);
+        }
+        out.push_str("<div class='actions'>");
         for fact in &pair.facts {
             reference(out, fact, super::direction::link_label(fact));
         }
         out.push_str("</div></div></div>");
     }
-    out.push_str("<figcaption class='pair'><p><b>Compare source in place.</b> Select a pair to expand it.</p><button class='link' data-all>All evidence ↗</button></figcaption></figure>");
+    out.push_str("</figure></details>");
 }
 
 fn chapter(out: &mut String, section: &Chapter<'_>, id: &str, number: &str, title: &str) {
     let _ = write!(
         out,
-        "<section tabindex='-1' class='essay' id='{id}'><h2><span>{number}</span>{title}</h2><div><h3>{}</h3><p>{}</p><p class='qualification'>{}</p><div class='actions'>",
-        esc(&section.heading),
-        esc(&section.text),
-        section.limit
+        "<section tabindex='-1' class='essay' id='{id}'><h2><span>{number}</span>{title}</h2><div><h3>{}</h3>",
+        esc(&section.heading)
     );
-    for fact in &section.facts {
-        reference(out, fact, super::direction::link_label(fact));
+    if !section.text.is_empty() {
+        let _ = write!(out, "<p>{}</p>", esc(&section.text));
     }
-    if section.facts.is_empty() {
-        out.push_str(SCOPE);
+    if !section.limit.is_empty() {
+        let _ = write!(out, "<p>{}</p>", section.limit);
     }
-    out.push_str("</div></div></section>");
+    out.push_str("</div></section>");
 }
 
-pub(super) fn render(out: &mut String, story: &Story<'_>, export_allowed: bool) {
-    out.push_str("<a class='skip' href='#change'>Skip to review</a><header class='bar'><div class='mast'><div class='identity'><strong>CodeShouldBehave</strong><span>Architectural Storyboard</span></div><div class='barTools'><button id='open-detail'>Detailed review</button>");
-    if export_allowed {
-        out.push_str("<button id='story-export'>Export Markdown</button>");
+pub(super) fn render(out: &mut String, story: &Story<'_>, review: &crate::Review) {
+    out.push_str(
+        "<a class='skip' href='#change'>Skip to review</a><header class='bar'><div class='mast'>\
+        <strong class='identity'>CodeShouldBehave</strong>\
+        <label class='theme-picker'>Themes<select id='review-theme'>",
+    );
+    for theme in ["Tide", "Signal", "Bloom", "Blueprint"] {
+        let _ = write!(out, "<option value='{theme}'>{theme}</option>");
     }
-    out.push_str("<button class='outline' data-all>Evidence</button></div></div></header>");
-    out.push_str("<div class='wrap'><div class='folio'><div class='toc'><div class='label'>In this story</div><nav aria-label='Story sections'>");
-    for (i, (id, name)) in [
-        ("change", "The change"),
-        ("build", "Build time"),
-        ("run", "Runtime"),
-        ("focus", "Review focus"),
-    ]
-    .iter()
-    .enumerate()
-    {
+    out.push_str("</select></label></div></header>");
+    out.push_str(
+        "<div class='wrap'><div class='folio'><div class='toc'><nav aria-label='Story sections'>",
+    );
+    let focus = review_questions(story);
+    let sections = [
+        ("change", "The change", true),
+        ("focus", "Review focus", !focus.is_empty()),
+        ("build", "Build time", true),
+        ("run", "Runtime", true),
+    ];
+    let visible = sections.into_iter().filter(|s| s.2).enumerate();
+    for (i, (id, name, _)) in visible.clone() {
         let _ = write!(
             out,
             "<a href='#{id}'{}><i>0{}</i>{name}</a>",
@@ -179,46 +180,74 @@ pub(super) fn render(out: &mut String, story: &Story<'_>, export_allowed: bool) 
             i + 1
         );
     }
-    let _ = write!(
-        out,
-        "</nav><p class='fine'>{}</p>{SCOPE}</div><article class='sheet'><section id='change' tabindex='-1'><h1>{}</h1><p class='lede'>{}</p>",
-        story.limit,
-        esc(&story.title),
-        esc(&story.lead)
-    );
-    let _ = write!(out, "<p class='fine mobile-limit'>{}</p>", story.limit);
-    plate(out, &story.pairs);
-    let first = &story.focus[0];
-    let (title, reason) = story.central.as_ref().map_or(
-        (first.title.as_str(), first.reason.as_str()),
-        |(title, reason)| (title.as_str(), *reason),
-    );
-    let _ = write!(
-        out,
-        "<div class='central'><h2>{}</h2><p>{}</p><a class='follow' href='#focus'>Go to review focus ↓</a></div></section>",
-        esc(title),
-        esc(reason)
-    );
-    chapter(out, &story.build, "build", "02", "Build time");
-    chapter(out, &story.runtime, "run", "03", "Runtime");
-    out.push_str("<section tabindex='-1' id='focus' class='essay'><h2><span>04</span>Review focus</h2><div><ol class='queries'>");
-    for q in &story.focus {
+    out.push_str("</nav></div><article class='sheet'><section id='change' tabindex='-1'>");
+    super::carousel::render(out, review, story);
+    out.push_str("</section>");
+    for (i, (id, name, _)) in visible.skip(1) {
+        if id == "focus" {
+            out.push_str("<section tabindex='-1' class='central' id='focus'><div class='focus-heading'><h2>Review focus</h2>");
+            if focus.iter().any(|q| q.perspectives.is_some()) {
+                out.push_str(
+                    "<fieldset class='review-modes'><legend class='sr'>Review mode</legend>",
+                );
+                for mode in ["Balanced", "Optimistic", "Pessimistic"] {
+                    let checked = if mode == "Balanced" { " checked" } else { "" };
+                    let _ = write!(
+                        out,
+                        "<label><input type='radio' name='review-mode' value='{mode}'{checked}><span>{mode}</span></label>"
+                    );
+                }
+                out.push_str("</fieldset>");
+            }
+            out.push_str("</div><ol class='queries'>");
+            if let Some((title, reason)) = &story.central {
+                let _ = write!(
+                    out,
+                    "<li><h3>{}</h3><p>{}</p></li>",
+                    esc(title),
+                    esc(reason)
+                );
+            }
+            questions(out, focus);
+            out.push_str("</ol></section>");
+        } else {
+            let section = if id == "build" {
+                &story.build
+            } else {
+                &story.runtime
+            };
+            chapter(out, section, id, &format!("0{}", i + 1), name);
+        }
+    }
+    out.push_str("</article></div><footer class='basefoot'><button type='button' class='link' data-scope>Coverage and provenance ↗</button><p>Made for humans by humans with love</p></footer></div>");
+}
+
+fn review_questions<'a>(story: &'a Story<'_>) -> &'a [super::story::Question<'a>] {
+    if story.build.facts.is_empty() && story.runtime.facts.is_empty() && story.central.is_none() {
+        &[]
+    } else {
+        &story.focus
+    }
+}
+
+fn questions(out: &mut String, focus: &[super::story::Question<'_>]) {
+    for q in focus {
         let _ = write!(
             out,
-            "<li><h3>{}</h3><p>{}</p>",
+            "<li><div class='balanced'><h3>{}</h3><p>{}</p></div>",
             esc(&q.title),
             esc(&q.reason)
         );
-        if let Some(f) = q.fact {
-            reference(out, f, "Inspect evidence");
-        } else {
-            out.push_str(SCOPE);
+        if let Some([optimistic, pessimistic]) = &q.perspectives {
+            let _ = write!(
+                out,
+                "<h3 class='optimistic'>{}</h3><h3 class='pessimistic'>{}</h3>",
+                esc(optimistic),
+                esc(pessimistic)
+            );
         }
         out.push_str("</li>");
     }
-    out.push_str("</ol><a class='topback' href='#change'>Back to the comparison ↑</a></div></section></article></div><div class='pair basefoot'><p>Written evidence only. No build or runtime behavior was measured.</p>");
-    out.push_str(SCOPE);
-    out.push_str("</div></div>");
 }
 
 pub(super) fn markdown(out: &mut String, story: &Story<'_>) {
@@ -239,26 +268,31 @@ pub(super) fn markdown(out: &mut String, story: &Story<'_>) {
                 md(&side.detail)
             );
         }
-        let _ = writeln!(out, "\n{}\n", pair.note);
+        if !pair.note.is_empty() {
+            let _ = writeln!(out, "\n{}\n", pair.note);
+        }
     }
     if let Some((title, reason)) = &story.central {
         let _ = writeln!(out, "## {}\n\n{reason}\n", md(title));
     }
     for (name, chapter) in [("Build time", &story.build), ("Runtime", &story.runtime)] {
-        let _ = writeln!(
-            out,
-            "## {name}\n\n### {}\n\n{}\n\n{}\n",
-            md(&chapter.heading),
-            md(&chapter.text),
-            chapter.limit
-        );
+        let _ = writeln!(out, "## {name}\n\n### {}\n", md(&chapter.heading));
+        if !chapter.text.is_empty() {
+            let _ = writeln!(out, "{}\n", md(&chapter.text));
+        }
+        if !chapter.limit.is_empty() {
+            let _ = writeln!(out, "{}\n", chapter.limit);
+        }
         for f in &chapter.facts {
             let _ = writeln!(out, "- {}: `{}`", super::direction::link_label(f), f.id);
         }
         out.push('\n');
     }
-    out.push_str("## Review focus\n\n");
-    for q in &story.focus {
+    let focus = review_questions(story);
+    if !focus.is_empty() {
+        out.push_str("## Review focus\n\n");
+    }
+    for q in focus {
         let _ = write!(out, "- **{}** {}", md(&q.title), md(&q.reason));
         if let Some(f) = q.fact {
             let _ = write!(out, " (`{}`)", f.id);

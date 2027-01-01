@@ -2,6 +2,7 @@
 use super::{
     construction,
     direction::{self, Observation},
+    guard,
     pairs::{self, Pair, short},
 };
 use crate::{
@@ -20,6 +21,7 @@ pub(crate) struct Question<'a> {
     pub title: String,
     pub reason: String,
     pub fact: Option<&'a Finding>,
+    pub perspectives: Option<[String; 2]>,
 }
 
 pub(crate) struct Story<'a> {
@@ -30,6 +32,7 @@ pub(crate) struct Story<'a> {
     pub lead: String,
     pub limit: &'static str,
     pub(super) pairs: Vec<Pair<'a>>,
+    pub(super) sequence: Option<guard::Sequence<'a>>,
     pub build: Chapter<'a>,
     pub runtime: Chapter<'a>,
     pub central: Option<(String, &'static str)>,
@@ -62,8 +65,20 @@ fn limits(review: &Review, report: &CanonicalReport) -> &'static str {
         _ if !review.warnings.is_empty() => {
             "The comparison has warnings. Check coverage before relying on the selected excerpts."
         }
-        "LIMITED" => "Coverage is limited. Missing observations do not rule out other changes.",
-        _ => "This comparison covers written source, not a build or a running system.",
+        "LIMITED" => "Coverage is limited. Other changes may be missing.",
+        _ => "Source comparison only. No build or runtime tests.",
+    }
+}
+
+fn comparison_status(review: &Review, report: &CanonicalReport) -> &'static str {
+    if report.outcome().starts_with("SUCCESS_") && review.warnings.is_empty() {
+        if review.base == review.head {
+            "No change"
+        } else {
+            "No change detected"
+        }
+    } else {
+        "Not determined"
     }
 }
 
@@ -88,25 +103,31 @@ impl<'a> Story<'a> {
         let construction::Construction {
             mut title,
             mut lead,
-            chapter: build,
+            chapter: mut build,
             pair,
             question,
             path: preferred,
+            owner,
         } = construction::select(review, &items);
         let flow = items
             .iter()
-            .filter_map(|o| Some(((Some(o.pin?.path.as_str()) != preferred, flow_rank(o)?), o)))
+            .filter_map(|o| {
+                let rank = flow_rank(o)?;
+                let other_file = Some(o.pin?.path.as_str()) != preferred;
+                let other_owner = owner.is_some_and(|key| key != (o.scope, o.name));
+                Some(((rank == 4, other_file, other_owner, rank), o))
+            })
             .min_by_key(|t| t.0)
             .map(|t| t.1);
         let limit = limits(review, report);
         let mut focus: Vec<_> = question.into_iter().collect();
         let mut central = None;
+        let mut sequence = None;
         let mut pairs: Vec<_> = pair.into_iter().collect();
         let mut runtime = Chapter {
-            heading: "No execution path established".into(),
-            text: "The available findings do not establish a change to calls or control flow."
-                .into(),
-            limit: "No runtime behavior or equivalence was measured.",
+            heading: String::new(),
+            text: String::new(),
+            limit: "",
             facts: vec![],
         };
         if let Some(item) = flow {
@@ -119,39 +140,141 @@ impl<'a> Story<'a> {
                 }
                 _ => "What determines whether execution reaches",
             };
-            runtime.heading = format!("{} · {name}", item.title());
-            runtime.text = format!(
-                "Compare the pinned expressions in {}. The source alone does not establish which path runs.",
-                short(&item.pin.unwrap().path)
-            );
+            let path = short(&item.pin.unwrap().path);
+            runtime.heading = "Not determined".into();
+            runtime.text = format!("No matching version of {name} to compare.");
             runtime.facts.push(item.finding);
-            if !lead.is_empty() {
-                lead.push(' ');
-            }
-            lead.push_str(&format!(
-                "In {name}, compare the written {}.",
-                match item.finding.claim {
-                    "error_propagation_syntax_changed" => "use of ?",
-                    "branch_or_loop_syntax_changed" => "control flow",
-                    "return_syntax_changed" => "returns",
-                    _ => "call or control construct",
+            let mut question = Question {
+                title: format!("{effect} {name}?"),
+                reason: path,
+                fact: Some(item.finding),
+                perspectives: None,
+            };
+            let mut pair = Pair::observed(review, item, "Runtime · written source", runtime.limit);
+            if !name.is_empty() {
+                let direct_return = pair.sides[1]
+                    .source
+                    .filter(|_| {
+                        item.finding.claim == "branch_or_loop_syntax_changed"
+                            && item.finding.classification
+                                == crate::findings::Classification::Verified
+                    })
+                    .and_then(guard::early_return);
+                if let Some((condition, value)) = direct_return {
+                    let call = pairs.first().and_then(|signature| {
+                        let fact = signature.facts.first()?;
+                        let [before, after] = &signature.sides;
+                        let pin = after.pin?;
+                        let branch = pair.sides[1].pin?;
+                        if fact.claim != "signature_changed"
+                            || pin.path != branch.path
+                            || pin.blob != branch.blob
+                            || pin.range[..2] > branch.range[..2]
+                            || pin.range[2..] < branch.range[2..]
+                        {
+                            return None;
+                        }
+                        guard::guarded_call(before.source?, after.source?, pair.sides[1].source?)
+                    });
+                    if let Some(call) = call {
+                        let (expression, target) = (call.expression, call.target);
+                        title = format!("{name} adds a check before {target}");
+                        lead = format!(
+                            "When {condition}, {name} returns {value} instead of calling {target}."
+                        );
+                        pair.sides[0].term = expression.into();
+                        pair.sides[1].term = format!("if {condition} {{ return {value}; }}");
+                        runtime.heading = "Changed".into();
+                        runtime.text = format!(
+                            "Before, {name} called {target} immediately. Now, when {condition}, it returns {value} instead."
+                        );
+                        question.title = format!("How should callers handle {value}?");
+                        question.reason =
+                            format!("Check whether callers still assume {target} ran.");
+                        if let Some(policy) =
+                            super::policy::blank_input(review, &items, &pairs[0], condition)
+                        {
+                            pair.sides[1].related = Some(policy);
+                            question.perspectives = Some([
+                                format!("Does nonblank input still reach {target} exactly once?"),
+                                format!(
+                                    "Could whitespace-only input be reported as a success if the caller ignores {value}?"
+                                ),
+                            ]);
+                            title = format!("Blank input no longer reaches {target}");
+                            lead = format!(
+                                "{name} now returns {value} for empty or whitespace-only input."
+                            );
+                            runtime.text = format!(
+                                "Before, {name} called {target} immediately. Now it checks for blank input first."
+                            );
+                            question.reason =
+                                format!("Compare how {name} handles blank and nonblank input.");
+                        } else {
+                            question.perspectives = Some([
+                                format!(
+                                    "When the check passes, does {name} still call {target} exactly once?"
+                                ),
+                                format!("Can a caller ignore {value} and assume {target} ran?"),
+                            ]);
+                        }
+                        sequence = Some(guard::Sequence {
+                            call,
+                            entry: item.name,
+                            condition,
+                            exit: value,
+                            blank: pair.sides[1].related.is_some(),
+                        });
+                        focus.clear();
+                    } else {
+                        if !lead.is_empty() {
+                            lead.push_str(" · ");
+                        }
+                        runtime.text =
+                            format!("The proposed {name} returns {value} when {condition}.");
+                        lead.push_str(&runtime.text);
+                        question.title = format!("Should {name} return {value} when {condition}?");
+                        question.perspectives = Some([
+                            format!("Does {name} return {value} for the intended inputs?"),
+                            format!("Could {condition} make {name} return {value} too early?"),
+                        ]);
+                    }
+                } else if let Some(change) = match item.finding.claim {
+                    "error_propagation_syntax_changed" => Some("changes how it uses ?"),
+                    "return_syntax_changed" => Some("changes how it returns"),
+                    "branch_or_loop_syntax_changed" => Some("changes a branch or loop"),
+                    "local_call_added" => Some("adds a call"),
+                    "local_call_removed" => Some("removes a call"),
+                    _ => None,
+                } {
+                    if !lead.is_empty() {
+                        lead.push_str(" · ");
+                    }
+                    let [before, after] = &pair.sides;
+                    runtime.text = match item.finding.claim {
+                        "local_call_added" => format!("Added a call to {name}."),
+                        "local_call_removed" => format!("Removed a call to {name}."),
+                        _ if before.term != after.term
+                            && before.source.is_some()
+                            && after.source.is_some() =>
+                        {
+                            format!("{name}: {} → {}", before.term, after.term)
+                        }
+                        _ => format!("{name} {change}."),
+                    };
+                    lead.push_str(&format!("{name} {change}."));
                 }
-            ));
-            focus.insert(0, Question { title: format!("{effect} {name}?"), reason: "Check the enclosing conditions and exits. A source edit need not change the path taken for every input.".into(), fact: Some(item.finding) });
-            pairs.push(Pair::observed(
-                review,
-                item,
-                "Runtime · written source",
-                runtime.limit,
-            ));
+            }
+            question
+                .perspectives
+                .get_or_insert_with(|| super::modes::prompts(item, &name));
+            focus.insert(0, question);
+            pairs.push(pair);
         } else if let Some((call, targets)) = pairs::calls(review, &items, preferred) {
             let [before, after] = &call.sides;
             if call.facts.len() == 2 {
-                runtime.heading = format!("The calls written inside {}", before.term);
-                runtime.text = format!(
-                    "The two declarations named {} contain the calls shown above. A shared name does not establish method identity or an equivalent result.",
-                    before.term
-                );
+                runtime.heading = "Not determined".into();
+                runtime.text = format!("{}: {} → {}", before.term, before.detail, after.detail);
                 if !lead.is_empty() {
                     lead.push(' ');
                 }
@@ -161,7 +284,7 @@ impl<'a> Story<'a> {
                 ));
             } else {
                 let cell = if after.pin.is_some() { after } else { before };
-                runtime.heading = format!("A call to inspect in {}", cell.term);
+                runtime.heading = "Not determined".into();
                 runtime.text = format!(
                     "The {} contains {}. A corresponding call on the other side is not established.",
                     if after.pin.is_some() {
@@ -185,6 +308,10 @@ impl<'a> Story<'a> {
                 title: format!("Which implementation receives the call to {}?", short(&pin.symbol)),
                 reason: "Check the receiver and the available implementations. A matching name alone cannot establish dispatch.".into(),
                 fact: call.facts.last().copied(),
+                perspectives: Some([
+                    format!("Which implementation should handle {}?", short(&pin.symbol)),
+                    format!("Could {} resolve to a different implementation than intended?", short(&pin.symbol)),
+                ]),
             };
             pairs.push(call);
             if let Some(targets) = targets {
@@ -199,39 +326,62 @@ impl<'a> Story<'a> {
             }
             focus.insert(0, question);
         } else if let Some(pair) = pairs::lexical(review, true) {
-            runtime.text = pair.note.into();
             pairs.push(pair);
+        }
+        for chapter in [&mut build, &mut runtime] {
+            if chapter.facts.is_empty() {
+                chapter.heading = comparison_status(review, report).into();
+            }
         }
         if title.is_empty() {
             title = if !runtime.facts.is_empty() {
-                runtime.heading.clone()
+                match flow {
+                    Some(item) if !item.name.is_empty() => {
+                        let topic = match item.finding.claim {
+                            "return_syntax_changed" => "Return changed",
+                            "branch_or_loop_syntax_changed" => "Control flow changed",
+                            "error_propagation_syntax_changed" => "Error handling changed",
+                            "local_call_added" => "New call",
+                            "local_call_removed" => "Removed call",
+                            _ => "Unpaired source",
+                        };
+                        format!("{topic}: {}", short(item.name))
+                    }
+                    _ => "Call target not confirmed".into(),
+                }
             } else if !pairs.is_empty() {
-                "A change in the written names".into()
+                "Names changed in the source".into()
             } else if report.outcome() == "SUCCESS_NO_FINDINGS" {
-                "No change established within this scope".into()
+                "No architectural changes detected".into()
             } else {
-                "The architectural direction is not established".into()
+                "Not enough evidence to compare architecture".into()
             };
         }
         if lead.is_empty() {
             lead = if !build.facts.is_empty() {
                 build.text.clone()
+            } else if !runtime.facts.is_empty() {
+                runtime.text.clone()
+            } else if !pairs.is_empty() {
+                "Names alone do not confirm a dependency or a call.".into()
             } else {
-                limit.into()
+                String::new()
             };
         }
         if let Some(item) = items
             .iter()
             .find(|o| o.finding.claim == "responsibility_extraction_candidate")
         {
-            focus.push(Question { title: format!("What should move behind {}?", short(item.name)), reason: "A call into a new inline module suggests a possible extraction. It does not establish a transfer of responsibility.".into(), fact: Some(item.finding) });
-        }
-        if let Some(item) = items.iter().find(|o| {
-            o.kind == "mod_item"
-                && o.finding.claim == "declaration_added"
-                && !build.facts.contains(&o.finding)
-        }) {
-            focus.push(Question { title: format!("Which consumers need the {} module?", short(item.name)), reason: "The proposal declares this module. The declaration alone does not establish its effective visibility.".into(), fact: Some(item.finding) });
+            let name = short(item.name);
+            focus.push(Question {
+                title: format!("What should move behind {name}?"),
+                reason: "A call into a new inline module suggests a possible extraction. It does not establish a transfer of responsibility.".into(),
+                fact: Some(item.finding),
+                perspectives: Some([
+                    format!("Which responsibility can {name} now handle on its own?"),
+                    format!("Could the caller and {name} both perform the same work?"),
+                ]),
+            });
         }
         if focus.is_empty() {
             let first = items.first();
@@ -239,7 +389,7 @@ impl<'a> Story<'a> {
                 .and_then(|o| o.pin)
                 .map(|p| &p.path)
                 .or_else(|| review.files.first().map(|f| &f.path));
-            focus.push(Question { title: path.map_or_else(|| "What does the selected comparison cover?".into(), |path| format!("What remains unverified in {}?", short(path))), reason: first.map_or_else(|| "Inspect the included source and coverage before drawing conclusions from an empty comparison.".into(), |o| format!("{}. Check the pinned evidence and analysis limits.", o.title())), fact: first.map(|o| o.finding) });
+            focus.push(Question { title: path.map_or_else(|| "What does the selected comparison cover?".into(), |path| format!("What remains unverified in {}?", short(path))), reason: first.map_or_else(|| "Inspect the included source and coverage before drawing conclusions from an empty comparison.".into(), |o| format!("{}. Check the pinned evidence and analysis limits.", o.title())), fact: first.map(|o| o.finding), perspectives: None });
         }
         focus.truncate(3);
         Self {
@@ -251,6 +401,7 @@ impl<'a> Story<'a> {
             lead,
             limit,
             pairs,
+            sequence,
             build,
             runtime,
             focus,

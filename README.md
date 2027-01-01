@@ -2,7 +2,7 @@
 
 Understand what a PR changes in the architecture and behavior of the system before reading the code diff.
 
-**Local A2 integration candidate, not a published release.** Start with a paired source comparison, inspect written build contracts and execution paths, then open the evidence behind each review question. This is static analysis: a changed call does not establish its runtime target. No AI, account or server is required for a local report.
+**v0.2.0-rc.6 · Interactive local reviews.** Compare before and after, step through supported Rust guard changes, and choose a reading style under Themes. This is static analysis, not a recording of execution. No AI, account or server is required for a local report.
 
 For a complete local site, build `csb` from the trusted candidate, not from the
 repository under review. With `REPO` set to a clean standalone clone and

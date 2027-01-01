@@ -1,10 +1,13 @@
 # `csb` — local behavioral review
 
-**Local integration candidate, not a published upgrade.** `csb` compares two
-exact commits. Start with the A2 before/after story, written build contracts,
-possible execution paths and evidence-backed review questions. Open detail
-for the structure map, source and coverage. These are not build or runtime
-measurements. Older local v1 sites keep their original detail view.
+`csb` compares two exact commits. Use the carousel to compare changes.
+For a supported Rust guard before a direct call, choose Side by side,
+Shared lanes or Walkthrough to follow the early return or continuation.
+These are source comparisons, not build or runtime measurements.
+
+Themes changes the appearance without resetting your place. Review focus
+changes the questions, not the findings. Open Coverage and provenance for
+analysis limits. Older local v1 sites keep their original detail view.
 
 It is deliberately narrow:
 
@@ -192,8 +195,9 @@ excluded from the site so a warm cache cannot change the output.
 - Behavioral flow extraction supports Rust plus the parser's JavaScript,
   TypeScript and Python profiles. Unsupported files are counted and disclosed;
   they are never silently treated as unchanged.
-- Architecture analysis indexes at most 150 changed files and 512 KiB per blob.
-  Truncation and deferral are reported in coverage.
+- Local Git review considers up to 1,000 changed files and 512 KiB per blob.
+  Source and patch size limits still apply. Inspect coverage for truncation
+  and deferred analysis.
 - Cross-file arrows are lexical call-name candidates, not resolved execution
   paths. The report says so in place.
 - HLD and LLD cards require a confirmed onboarding context and the server

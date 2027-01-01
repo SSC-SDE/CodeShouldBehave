@@ -504,15 +504,19 @@ fn real_local_review_opens_on_architecture_and_escapes_evidence_paths() {
     let overview = html.split_once("id='view-overview'").unwrap().1;
     let (canvas, details) = overview.split_once("id='evidence-drawer'").unwrap();
     assert!(html.contains("<body class='review-focus'>"));
-    assert!(canvas.contains("The written signature changes: review"));
+    assert!(canvas.contains("Signature changed: review"));
     assert!(canvas.contains("Branch or loop syntax changed"));
     // A separate trait is not evidence of a change to review's contract.
     assert!(!canvas.contains("Port"));
     assert!(canvas.contains("peer.send()"));
-    assert!(!canvas.contains("A new trait is declared"));
+    assert!(!canvas.contains("New trait:"));
     assert!(!canvas.contains("responsibility extraction"));
     assert!(!canvas.contains("finding counts"));
-    assert!(canvas.contains("Coverage is limited") || canvas.contains("comparison has warnings"));
+    assert!(canvas.contains("Coverage and provenance"));
+    assert!(!html.contains("id='export'"));
+    for removed in ["Detailed review", "Export Markdown", "data-all", "class='fine mobile-limit'", "<figcaption>", "Inspect evidence"] {
+        assert!(!canvas.contains(removed), "{removed}");
+    }
     assert!(details.contains("<strong>0</strong><span>Unknown findings</span>"));
     assert!(details.contains("overview-coverage' open><summary>Coverage and limits · LIMITED"));
     assert!(details.contains("Zero unknown findings does not mean complete coverage or certainty."));

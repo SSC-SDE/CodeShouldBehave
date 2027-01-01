@@ -24,17 +24,16 @@ fn rank(item: &Observation<'_>) -> Option<u8> {
 fn wording(item: &Observation<'_>) -> (&'static str, &'static str) {
     match (item.finding.claim, item.kind) {
         ("signature_changed", _) => (
-            "The written signature changes",
+            "Signature changed",
             "Which callers depend on the previous signature of",
         ),
         ("visibility_changed", _) => (
             "The visibility modifier changes",
             "Which consumers should be able to name",
         ),
-        ("declaration_added", "trait_item") => (
-            "A new trait is declared",
-            "Which implementations need to satisfy",
-        ),
+        ("declaration_added", "trait_item") => {
+            ("New trait", "Which implementations need to satisfy")
+        }
         ("proposal_declaration_presence", _) => (
             "The declaration is visible in the proposal",
             "Is there a baseline counterpart for",
@@ -86,6 +85,49 @@ fn bound<'a>(pair: &Pair<'a>, name: &str) -> Option<(&'a str, &'a str)> {
     (ident(param) && ident(bound)).then_some((param, bound))
 }
 
+// Only compare complete function declarations. A missing Rust return type
+// means unit, not an unknown type or an unavailable excerpt.
+fn signature_change(pair: &Pair<'_>, name: &str) -> Option<String> {
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&tree_sitter_rust::LANGUAGE.into())
+        .ok()?;
+    let mut signature = |source: &str| {
+        if source.len() > 4096 {
+            return None;
+        }
+        let tree = parser.parse(source, None)?;
+        let root = tree.root_node();
+        let function = root.named_child(0)?;
+        if root.has_error() || root.named_child_count() != 1 || function.kind() != "function_item" {
+            return None;
+        }
+        let parameters = function.child_by_field_name("parameters")?.byte_range();
+        let result = function
+            .child_by_field_name("return_type")
+            .map(|node| node.byte_range());
+        Some((parameters, result))
+    };
+    let [before, after] = pair.sides.each_ref().map(|side| side.source);
+    let (before, after) = (before?, after?);
+    let (args, old) = signature(before)?;
+    let (params, new) = signature(after)?;
+    let old = old.map_or("()", |range| &before[range]);
+    let new = new.map_or("()", |range| &after[range]);
+    let mut changes = Vec::new();
+    if before[args.clone()] != after[params.clone()] {
+        changes.push(format!(
+            "parameters: {} → {}",
+            short(&before[args]),
+            short(&after[params])
+        ));
+    }
+    if old != new {
+        changes.push(format!("return type: {} → {}", short(old), short(new)));
+    }
+    (!changes.is_empty()).then(|| format!("{name} {}", changes.join("; ")))
+}
+
 pub(super) struct Construction<'a> {
     pub title: String,
     pub lead: String,
@@ -93,25 +135,43 @@ pub(super) struct Construction<'a> {
     pub pair: Option<Pair<'a>>,
     pub question: Option<Question<'a>>,
     pub path: Option<&'a str>,
+    pub owner: Option<(&'a str, &'a str)>,
 }
 
 pub(super) fn select<'a>(review: &'a Review, items: &[Observation<'a>]) -> Construction<'a> {
     let mut chapter = Chapter {
-        heading: "No build contract established".into(),
-        text: "The available evidence does not establish a change to a declaration or dependency."
-            .into(),
-        limit: "No compilation or generated output was measured.",
+        heading: String::new(),
+        text: String::new(),
+        limit: "",
         facts: vec![],
     };
+    // Break ties between signatures with a change in the same function,
+    // rather than combining unrelated files just because they sort first.
+    let changed_bodies = items
+        .iter()
+        .filter_map(|o| {
+            (o.finding.classification == Classification::Verified
+                && matches!(
+                    o.finding.claim,
+                    "branch_or_loop_syntax_changed"
+                        | "return_syntax_changed"
+                        | "error_propagation_syntax_changed"
+                ))
+            .then_some((o.pin?.path.as_str(), o.scope, o.name))
+        })
+        .collect::<std::collections::BTreeSet<_>>();
     let Some((_, item, path)) = items
         .iter()
-        .filter_map(|o| Some((rank(o)?, o, o.pin?.path.as_str())))
+        .filter_map(|o| {
+            let path = o.pin?.path.as_str();
+            let rank = rank(o)?;
+            let paired = o.finding.claim == "signature_changed"
+                && changed_bodies.contains(&(path, o.scope, o.name));
+            Some(((rank, !paired), o, path))
+        })
         .min_by_key(|t| t.0)
     else {
         let pair = pairs::lexical(review, false);
-        if let Some(p) = &pair {
-            chapter.text = p.note.into();
-        }
         return Construction {
             title: String::new(),
             lead: String::new(),
@@ -119,47 +179,51 @@ pub(super) fn select<'a>(review: &'a Review, items: &[Observation<'a>]) -> Const
             pair,
             question: None,
             path: None,
+            owner: None,
         };
     };
-    let mut pair = Pair::observed(
-        review,
-        item,
-        "Build time",
-        "These are written declarations, not a compiler result.",
-    );
+    let mut pair = Pair::observed(review, item, "Build time", "");
     let name = short(item.name);
     let (heading, prompt) = wording(item);
     let mut title = format!("{heading}: {name}");
-    chapter.heading = heading.into();
-    chapter.text = format!(
-        "{} in {}. This describes the source, not which downstream code can reach it.",
-        item.title(),
-        short(path)
-    );
+    chapter.heading = if item.finding.claim == "proposal_declaration_presence" {
+        "Not determined"
+    } else {
+        "Changed"
+    }
+    .into();
+    chapter.text = match item.finding.claim {
+        "signature_changed" => signature_change(&pair, &name).unwrap_or_else(|| title.clone()),
+        "proposal_declaration_presence" => {
+            format!("No baseline declaration to compare with {name}.")
+        }
+        "declaration_added" => format!("Added {name} in {}.", short(path)),
+        "declaration_removed" => format!("Removed {name} from {}.", short(path)),
+        _ if pair.sides[0].term != pair.sides[1].term => {
+            format!("{} → {}", pair.sides[0].term, pair.sides[1].term)
+        }
+        _ => title.clone(),
+    };
     chapter.facts.push(item.finding);
     let mut lead = match item.finding.claim {
-        "declaration_added" => format!("The proposal declares {name} in {}.", short(path)),
         "declaration_removed" => {
             format!("The baseline declaration of {name} is no longer present in the same scope.")
         }
         "proposal_declaration_presence" => {
             format!("{name} appears in the proposed source. Its baseline counterpart is unknown.")
         }
-        _ => format!("Compare the written contract for {name} before and after the change."),
+        _ => short(path),
     };
     let mut question = Question {
         title: format!("{prompt} {name}?"),
-        reason: format!(
-            "Inspect the declaration in {}. The comparison does not show downstream compilation results.",
-            short(path)
-        ),
+        reason: short(path),
         fact: Some(item.finding),
+        perspectives: Some(super::modes::prompts(item, &name)),
     };
     if let Some((param, contract)) = bound(&pair, item.name) {
         title = format!("A {contract} bound for {name}");
-        chapter.heading = format!("{name} now takes a type parameter");
         chapter.text = format!(
-            "The baseline declares a unit struct. The proposed type parameter {param} must satisfy {contract}. Code that constructed the bare unit value may need to change."
+            "{name} was a unit struct. It now requires a type {param} that implements {contract}."
         );
         pair.sides[0].term = name.clone();
         pair.sides[0].detail = "A unit struct with no fields.".into();
@@ -167,6 +231,12 @@ pub(super) fn select<'a>(review: &'a Review, items: &[Observation<'a>]) -> Const
         pair.sides[1].detail = format!("The type parameter is bounded by {contract}.");
         lead = "The unit struct becomes a generic type.".into();
         question.title = format!("Which type will callers supply for {param}?");
+        question.perspectives = Some([
+            format!("Which existing type implements {contract} for {name}?"),
+            format!(
+                "Which construction sites still use {name} without a type implementing {contract}?"
+            ),
+        ]);
         question.reason = format!(
             "Look for construction sites that used the bare {name} value. The new bound requires an implementation of {contract}."
         );
@@ -218,5 +288,6 @@ pub(super) fn select<'a>(review: &'a Review, items: &[Observation<'a>]) -> Const
         pair: Some(pair),
         question: Some(question),
         path: Some(path),
+        owner: (item.finding.claim == "signature_changed").then_some((item.scope, item.name)),
     }
 }

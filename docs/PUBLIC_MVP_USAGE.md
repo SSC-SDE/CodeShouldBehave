@@ -1,3 +1,9 @@
+## CodeShouldBehave v0.2.0-rc.6 · Local CLI
+
+Build with `cargo build --locked --release --bin csb` and follow the
+[local review guide](docs/CLI_USAGE.md). The interactive carousel, sequence
+views and Themes menu are for local reports. Keep review output private.
+
 # CodeShouldBehave public review workspace
 
 Understand what a PR changes in the architecture and behavior of the system before reading the code diff.

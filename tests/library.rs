@@ -460,13 +460,13 @@ impl Port for Service { fn send(&self, count: u16) {} }
     let (_, overview) = html.split_once("id='view-overview'").unwrap();
     let (summary, inspector) = overview.split_once("id='review-findings'>").unwrap();
     let evidence = inspector.split_once("</script>").unwrap().0;
-    assert!(summary.contains("A new trait is declared: Port"));
+    assert!(summary.contains("New trait: Port"));
     assert!(summary.contains("self::worker::persist"));
     assert!(summary.contains("possible extraction"));
     assert!(summary.contains("Question-mark propagation syntax changed"));
-    assert!(summary.contains("No compilation or generated output was measured."));
+    assert!(!summary.contains("This report did not run"));
     let markdown = flowdiff::render_analysis_markdown(&result);
-    assert!(markdown.starts_with("# A new trait is declared: Port"));
+    assert!(markdown.starts_with("# New trait: Port"));
     assert!(markdown.contains("## Build time") && markdown.contains("## Runtime"));
     assert!(markdown.contains("## Review focus"));
     assert!(evidence.contains("Written import removed"));
@@ -494,13 +494,99 @@ fn lexical_review_shows_call_names_without_claiming_a_binding() {
     let result = analyze_review(&input, &Cancellation::default()).unwrap();
     let html = flowdiff::render_analysis_html(&result);
     let canvas = html.split_once("id='view-overview'").unwrap().1.split_once("id='evidence-drawer'").unwrap().0;
-    assert!(canvas.contains("Lexical highlights only"));
+    assert!(!canvas.contains("aria-roledescription='carousel'"));
+    assert!(!canvas.contains("id='focus'"));
+    assert!(!canvas.contains("name='review-mode'"));
+    assert_eq!(canvas.matches("<h3>Not determined</h3>").count(), 2);
+    assert!(!canvas.contains("No change detected"));
     assert!(canvas.contains("<code>from gateway import charge</code>"));
     assert!(canvas.contains("<code>pay</code>"));
     assert!(canvas.contains("<code>charge</code>"));
     assert!(canvas.contains("Names do not establish dependencies or execution."));
     assert!(!canvas.contains("Bounded local call"));
     assert!(result.canonical.findings().is_empty());
+}
+
+#[test]
+fn review_separates_signature_changes_from_runtime_changes() {
+    let repo = Repo::new();
+    fs::write(repo.0.join("api.rs"), "fn send() {}\n").unwrap();
+    repo.commit("before");
+    fs::write(repo.0.join("api.rs"), "fn send(x: bool) {}\n").unwrap();
+    repo.commit("after");
+    let input = request(&repo, "HEAD~1", "HEAD", repo.0.join("cache"), access());
+    let result = analyze_review(&input, &Cancellation::default()).unwrap();
+    let html = flowdiff::render_analysis_html(&result);
+    let build = html.split_once("id='build'").unwrap().1.split_once("</section>").unwrap().0;
+    let run = html.split_once("id='run'").unwrap().1.split_once("</section>").unwrap().0;
+    assert!(build.contains("send parameters: () → (x: bool)"));
+    assert!(run.contains("<h3>No change detected</h3>"));
+}
+
+#[test]
+fn same_revision_has_two_no_change_verdicts() {
+    let repo = Repo::new();
+    fs::write(repo.0.join("queue.rs"), "fn send() {}\n").unwrap();
+    repo.commit("unchanged");
+    let input = request(&repo, "HEAD", "HEAD", repo.0.join("cache"), access());
+    let result = analyze_review(&input, &Cancellation::default()).unwrap();
+    let html = flowdiff::render_analysis_html(&result);
+    assert_eq!(html.matches("<h3>No change</h3>").count(), 2);
+    let markdown = flowdiff::render_analysis_markdown(&result);
+    assert!(markdown.contains("## Build time\n\n### No change\n"));
+    assert!(markdown.contains("## Runtime\n\n### No change\n"));
+}
+
+#[test]
+fn review_connects_a_blank_input_check_to_the_skipped_call() {
+    let repo = Repo::new();
+    fs::write(repo.0.join("main.rs"), "mod api;\n").unwrap();
+    fs::write(repo.0.join("api.rs"), "pub fn send(x: &str) { push(x); }\n").unwrap();
+    repo.commit("before");
+    fs::write(repo.0.join("main.rs"), "mod policy;\nmod api;\n").unwrap();
+    fs::write(repo.0.join("policy.rs"), "pub fn valid(s: &str) -> bool { !s.trim().is_empty() }\n").unwrap();
+    fs::write(repo.0.join("api.rs"), "use crate::policy::valid;\npub fn send(x: &str) -> bool { if !valid(x) { return false; } push(x); true }\n").unwrap();
+    repo.commit("after");
+    let input = request(&repo, "HEAD~1", "HEAD", repo.0.join("cache"), access());
+    let result = analyze_review(&input, &Cancellation::default()).unwrap();
+    let html = flowdiff::render_analysis_html(&result);
+    let canvas = html.split_once("id='view-overview'").unwrap().1.split_once("id='evidence-drawer'").unwrap().0;
+    assert!(canvas.contains("Blank input no longer reaches push"));
+    assert!(canvas.contains("send now returns false for empty or whitespace-only input."));
+    assert!(canvas.contains("data-condition='!valid(x)' data-exit='false' data-blank='true'"));
+    assert!(canvas.contains("data-new='true'"));
+    assert!(canvas.contains("Does nonblank input still reach push exactly once?"));
+    assert!(canvas.contains("Could whitespace-only input be reported as a success if the caller ignores false?"));
+    assert!(canvas.contains("!s.trim().is_empty()"));
+    assert_eq!(canvas.matches("Made for humans by humans with love").count(), 1);
+}
+
+#[test]
+fn review_explains_a_guard_before_a_call_once() {
+    let repo = Repo::new();
+    fs::write(repo.0.join("catalog.rs"), "pub fn quote(x: u32) {}\n").unwrap();
+    fs::write(repo.0.join("queue.rs"), "pub fn send(x: bool) { push(x); }\n").unwrap();
+    repo.commit("before");
+    fs::write(repo.0.join("catalog.rs"), "pub fn quote(x: u64) {}\n").unwrap();
+    fs::write(repo.0.join("queue.rs"),
+        "pub fn send(x: bool) -> bool { if !x { return false; } push(x); true }\n").unwrap();
+    repo.commit("after");
+    let input = request(&repo, "HEAD~1", "HEAD", repo.0.join("cache"), access());
+    let result = analyze_review(&input, &Cancellation::default()).unwrap();
+    let html = flowdiff::render_analysis_html(&result);
+    let canvas = html.split_once("id='view-overview'").unwrap().1.split_once("id='evidence-drawer'").unwrap().0;
+    assert!(canvas.contains("send adds a check before push"));
+    assert!(!canvas.contains("Other changes"));
+    assert!(canvas.contains("data-entry='send' data-target='push' data-condition='!x'"));
+    assert!(canvas.contains("data-exit='false' data-blank='false' data-old='()' data-new='true'"));
+    assert!(canvas.contains("Signature changed: quote"));
+    assert!(canvas.contains("quote(x: u32)"));
+    assert!(canvas.contains("quote(x: u64)"));
+    assert_eq!(canvas.matches("<h3>Changed</h3>").count(), 2);
+    assert!(canvas.contains("send return type: () → bool"));
+    assert!(canvas.contains("Before, send called push immediately. Now, when !x, it returns false instead."));
+    assert_eq!(canvas.matches("How should callers handle false?").count(), 1);
+    assert!(flowdiff::render_analysis_markdown(&result).starts_with("# send adds a check before push"));
 }
 
 #[test]
@@ -521,10 +607,15 @@ fn large_review_prioritizes_interfaces_and_keeps_all_evidence_off_canvas() {
     let html = flowdiff::render_analysis_html(&result);
     let overview = html.split_once("id='view-overview'").unwrap().1;
     let (canvas, details) = overview.split_once("id='evidence-drawer'").unwrap();
-    assert!(canvas.contains("A new trait is declared: Gateway"));
+    assert!(canvas.contains("New trait: Gateway"));
+    assert!(details.contains("<dt>Changed files</dt><dd>12</dd>"));
+    assert!(!canvas.contains("Highlights"));
+    assert!(canvas.contains("aria-roledescription='carousel'"));
+    assert!(canvas.contains("Visibility changed: run"));
+    assert_eq!(canvas.matches("class='sequence'").count(), canvas.matches("class='change-slide'").count());
     assert!(canvas.contains("Branch or loop syntax changed"));
     assert!(canvas.matches("data-pair='").count() <= 3);
-    assert!(!canvas.contains("area0.rs"));
+    assert!(canvas.matches("class='change-slide'").count() <= 10);
     assert!(!html.contains("class='chart-node "));
     let evidence = details.split_once("id='review-findings'>").unwrap().1.split_once("</script>").unwrap().0;
     for finding in result.canonical.findings() {

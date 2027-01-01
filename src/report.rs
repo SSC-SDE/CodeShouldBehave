@@ -637,12 +637,14 @@ pub(crate) fn html_document(review: &Review, story: Option<&crate::review_overvi
     out.push_str(include_str!("orbital.css"));
     if canonical.is_some() {
         out.push_str(include_str!("review-canvas.css"));
+        out.push_str(include_str!("review-sequence.css"));
+        out.push_str(include_str!("review-themes.css"));
         out.push_str("</style></head><body class='review-focus'>");
     } else {
         out.push_str("</style></head><body>");
     }
     out.push_str("<header class='topbar'><a class='brand' href='#'><span class='brand-mark'>CSB</span>CodeShouldBehave<span class='beta'>LOCAL</span></a><div class='top-context'>CODE REVIEW<span>/</span>BEHAVIORAL DIFF</div>");
-    if export_allowed { out.push_str("<button id='export' class='export'>↓ Export Markdown</button>"); }
+    if export_allowed && story.is_none() { out.push_str("<button id='export' class='export'>↓ Export Markdown</button>"); }
     out.push_str("</header><div class='layout'><aside><div class='repo-label'>WORKSPACE</div>");
     let _ = write!(
         out,
@@ -707,7 +709,7 @@ pub(crate) fn html_document(review: &Review, story: Option<&crate::review_overvi
     }
     out.push_str("<button class='tab' id='tab-context' role='tab' aria-controls='view-context' aria-selected='false' data-view='context'>Context</button><button class='tab' id='tab-summary' role='tab' aria-controls='view-summary' aria-selected='false' data-view='summary'>Summary</button></div>");
     if let Some(story) = story {
-        crate::review_overview::render(&mut out, review, story, export_allowed);
+        crate::review_overview::render(&mut out, review, story);
     } else {
         landmarks(&mut out, review);
     }
@@ -796,6 +798,8 @@ pub(crate) fn html_document(review: &Review, story: Option<&crate::review_overvi
     }
     out.push_str("<script>");
     if canonical.is_some() {
+        out.push_str(include_str!("review-carousel.js"));
+        out.push_str(include_str!("review-sequence.js"));
         out.push_str(include_str!("review-detail.js"));
     }
     out.push_str(include_str!("ui.js"));

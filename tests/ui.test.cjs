@@ -71,7 +71,7 @@ function harness(architecture, reviewFiles = [], findingId) {
     URLSearchParams, Blob, URL: { createObjectURL(blob) { download = blob; return 'blob:test'; }, revokeObjectURL() {} }, setTimeout() {},
     window: {location, history: {pushState(_, __, hash) { location.hash = hash; }}, addEventListener(name, fn) { windowHandlers[name] = fn; }}, requestAnimationFrame() {},
   };
-  const scripts = findingId ? ['review-detail.js', 'ui.js'] : ['ui.js'];
+  const scripts = findingId ? ['review-carousel.js', 'review-sequence.js', 'review-detail.js', 'ui.js'] : ['ui.js'];
   vm.runInNewContext(scripts.map(file => readFileSync(require('node:path').join(__dirname, '../src', file), 'utf8')).join('\n'), sandbox);
   return { get, files, panels, location, windowHandlers, choices, chart, trigger, preview, findingLink, text: () => download.text() };
 }
@@ -153,6 +153,29 @@ test('canonical review starts on architecture and navigates pinned evidence to t
   h.location.hash = '#finding-' + id;
   h.windowHandlers.hashchange();
   assert.equal(h.get('#view-overview').hidden, false);
+});
+
+test('change carousel wraps, ignores vertical swipes and supports keyboard navigation', () => {
+  const slides = [{hidden:false}, {hidden:true}, {hidden:true}];
+  const handlers = {}, position = {};
+  const root = {
+    querySelector: () => position,
+    querySelectorAll: selector => selector === '.change-slide' ? slides : [],
+    addEventListener: (name, handler) => { handlers[name] = handler; },
+  };
+  vm.runInNewContext(readFileSync(require('node:path').join(__dirname, '../src/review-carousel.js'), 'utf8'),
+    {document: {querySelectorAll: () => [root]}});
+  handlers.keydown({key:'ArrowLeft', preventDefault() {}});
+  assert.deepEqual(slides.map(s => s.hidden), [true,true,false]);
+  const swipe = (x,y) => {
+    handlers.touchstart({touches:[{clientX:100, clientY:100}]});
+    handlers.touchend({changedTouches:[{clientX:x, clientY:y}]});
+  };
+  swipe(45, 230);
+  assert.equal(position.textContent, '3 of 3');
+  swipe(10, 110);
+  assert.equal(position.textContent, '1 of 3');
+  assert.deepEqual(slides.map(s => s.hidden), [false,true,true]);
 });
 
 test('large review jumps to off-page evidence and source without mounting every row', () => {

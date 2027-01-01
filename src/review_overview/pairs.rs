@@ -275,7 +275,7 @@ pub(super) fn lexical(review: &Review, behavior: bool) -> Option<Pair<'_>> {
             sides,
             facts: vec![],
             preview: Some(index),
-            note: "Lexical highlights only. Names do not establish dependencies or execution.",
+            note: "Names do not establish dependencies or execution.",
         });
     }
     None

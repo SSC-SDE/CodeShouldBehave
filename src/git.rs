@@ -15,7 +15,12 @@ use std::{
 };
 
 const MAX_FILES: usize = 150;
+const MAX_LOCAL_FILES: usize = 1_000;
 const MAX_BLOB: usize = 512 * 1024;
+const MAX_PATCH: usize = 256 * 1024;
+// More small files must not increase the previous worst-case payload.
+const SOURCE_BUDGET: usize = MAX_FILES * 2 * MAX_BLOB;
+const PATCH_BUDGET: usize = MAX_FILES * MAX_PATCH;
 static NEXT_LEASE: AtomicU64 = AtomicU64::new(0);
 
 /// Pins immutable commits while a mirror is being read so a concurrent
@@ -508,9 +513,14 @@ pub(crate) fn review(
         impacts: vec![],
         warnings: vec![],
     };
-    if parts.len() / 2 > MAX_FILES {
+    let file_limit = if request.scope.primary_repository.provider() == "local-git" {
+        MAX_LOCAL_FILES
+    } else {
+        MAX_FILES
+    };
+    if parts.len() / 2 > file_limit {
         result.warnings.push(format!(
-            "Only the first {MAX_FILES} of {} changed files are included.",
+            "Only the first {file_limit} of {} changed files are included.",
             parts.len() / 2
         ));
     }
@@ -524,7 +534,7 @@ pub(crate) fn review(
     }
     let mut changes = Vec::new();
     let mut object_ids = std::collections::BTreeSet::new();
-    for pair in parts.chunks_exact(2).take(MAX_FILES) {
+    for pair in parts.chunks_exact(2).take(file_limit) {
         let path = match std::str::from_utf8(pair[1]) {
             Ok(p) => p,
             Err(_) => {
@@ -590,6 +600,7 @@ pub(crate) fn review(
     }
     let object_ids = object_ids.into_iter().collect::<Vec<_>>();
     let mut objects = std::collections::BTreeMap::new();
+    let mut remaining = SOURCE_BUDGET;
     for chunk in object_ids.chunks(128) {
         let values = batch_blobs(
             &request.repository,
@@ -598,6 +609,12 @@ pub(crate) fn review(
             64 * 1024 * 1024,
             cancellation,
         )?;
+        for value in &values {
+            if let BatchBlob::Data(bytes) = value {
+                remaining = remaining.checked_sub(bytes.len())
+                    .ok_or("Changed sources exceed 150 MiB; narrow the review scope")?;
+            }
+        }
         objects.extend(chunk.iter().cloned().zip(values));
     }
     let source = |oid: Option<&String>| -> Result<String, String> {
@@ -618,7 +635,11 @@ pub(crate) fn review(
             )),
         }
     };
+    // A shared blob is loaded once but expanded once for each path.
+    let mut source_left = SOURCE_BUDGET;
+    let mut patch_left = PATCH_BUDGET;
     for change in changes {
+        cancellation.checkpoint()?;
         let path = change.path;
         let status = change.status;
         let mut notes = vec![];
@@ -636,6 +657,8 @@ pub(crate) fn review(
             notes.push(format!("After: {e}"));
             String::new()
         });
+        source_left = source_left.checked_sub(before.len() + after.len())
+            .ok_or("Changed sources exceed 150 MiB; narrow the review scope")?;
         for (side, oid) in [("before", change.old_oid.as_ref()), ("after", change.new_oid.as_ref())] {
             if let Some(oid) = oid {
                 if matches!(objects.get(oid), Some(BatchBlob::Missing)) {
@@ -663,7 +686,7 @@ pub(crate) fn review(
                     "--",
                     &path,
                 ],
-                256 * 1024,
+                MAX_PATCH,
             )
             .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
             .unwrap_or_else(|e| {
@@ -673,6 +696,8 @@ pub(crate) fn review(
         } else {
             String::new()
         };
+        patch_left = patch_left.checked_sub(patch.len())
+            .ok_or("Combined diffs exceed 37.5 MiB; narrow the review scope")?;
         let mut file = FileReview::new(
             path.clone(),
             status,

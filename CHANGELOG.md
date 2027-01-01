@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.2.0-rc.6 — Interactive local reviews
+
+- Compare before and after in a manual carousel. For supported Rust early-return
+  checks, switch between Side by side, Shared lanes and Walkthrough.
+- Choose Tide, Signal, Bloom or Blueprint under Themes without losing your place.
+- Review focus offers Balanced, Optimistic and Pessimistic questions. Build time
+  and Runtime summarize source changes, not measurements. Check Coverage and
+  provenance for limits.
+- Local Git reviews consider up to 1,000 changed files within source and patch
+  size limits. Generated reports contain private source; do not publish them.
+
 ## Unreleased: Architectural Storyboard A2 integration candidate
 
 - Read the change before the diff. Compare pinned source, distinguish written

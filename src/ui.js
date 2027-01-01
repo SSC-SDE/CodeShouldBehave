@@ -110,12 +110,6 @@ document.querySelectorAll('[data-source-preview]').forEach(link => {
     tab.scrollIntoView?.({block:'center'});
   });
 });
-document.querySelector('#open-detail')?.addEventListener('click', () => {
-  const tab = document.querySelector(activeFile ? '#tab-source' : '#tab-architecture');
-  selectTab(tab);
-  tab.focus();
-  tab.scrollIntoView?.({block:'center'});
-});
 function openFinding(hash) {
   if (!/^#finding-[0-9a-f]{64}$/.test(hash) || !detail?.reveal(hash.slice(9))) return false;
   selectTab(tabs.find(tab => tab.dataset.view === 'overview'), false);

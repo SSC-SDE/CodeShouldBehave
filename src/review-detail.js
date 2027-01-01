@@ -76,20 +76,11 @@ function reviewDetails(openEvidence) {
   }
   if (data) {
     const scope = get('scope-drawer');
-    document.querySelectorAll('[data-all]').forEach(button => button.addEventListener('click', () => {
-      load();
-      search.value = classification.value = area.value = '';
-      matches = rows;
-      display(0);
-      drawer.showModal();
-      search.focus();
-    }));
     document.querySelectorAll('[data-scope]').forEach(button => button.addEventListener('click', () => {
       scope.showModal();
       scope.scrollTop = 0;
     }));
     document.querySelectorAll('[data-close]').forEach(button => button.addEventListener('click', () => button.closest('dialog').close()));
-    get('story-export')?.addEventListener('click', () => get('export').click());
     const pairs = [...document.querySelectorAll('[data-pair]')];
     let current;
     function selectPair(button) {

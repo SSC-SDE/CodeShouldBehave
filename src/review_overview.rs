@@ -2,10 +2,14 @@ use crate::{Review, SideCoverage, architecture::{Architecture, FileNode}, findin
 use std::{collections::BTreeMap, fmt::Write};
 
 mod canvas;
+mod carousel;
 mod construction;
 pub(crate) mod delivery;
 mod direction;
+mod guard;
+mod modes;
 mod pairs;
+mod policy;
 mod story;
 pub(crate) use story::Story;
 
@@ -13,12 +17,13 @@ pub(crate) fn markdown(out: &mut String, story: &Story<'_>) {
     canvas::markdown(out, story);
 }
 
-pub(super) fn render(out: &mut String, review: &Review, story: &Story<'_>, export_allowed: bool) {
+pub(super) fn render(out: &mut String, review: &Review, story: &Story<'_>) {
     let canonical = story.report;
     out.push_str("<section id='view-overview' role='tabpanel' aria-labelledby='tab-overview'>");
-    canvas::render(out, story, export_allowed);
+    canvas::render(out, story, review);
     inspector(out, review, canonical, &story.items);
-    out.push_str("<dialog id='scope-drawer' aria-labelledby='scope-title'><header class='drawerHead pair'><h2 id='scope-title'>Coverage &amp; provenance</h2><button class='outline' data-close>Close</button></header><div class='drawerBody'><dl class='metadata'>");
+    out.push_str("<dialog id='scope-drawer' aria-labelledby='scope-title'><header class='drawerHead pair'><h2 id='scope-title'>Coverage and provenance</h2><button class='outline' data-close>Close</button></header><div class='drawerBody'><dl class='metadata'>");
+    let _ = write!(out, "<dt>Changed files</dt><dd>{}</dd><dt>Scope</dt><dd>{}</dd>", review.files.len(), esc(story.limit));
     for (label, value) in [
         ("Selected baseline", canonical.selected_baseline()), ("Effective baseline", canonical.effective_baseline()),
         ("Proposal", canonical.proposal()), ("Comparison", canonical.comparison_mode()),
