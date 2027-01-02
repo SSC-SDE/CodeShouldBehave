@@ -540,7 +540,11 @@ fn review(arguments: Vec<String>) -> Result<u8, CliError> {
         actions: BTreeSet::from([Action::Index, Action::Graph, Action::Source, Action::Export]),
         paths: PathScope::all(),
     }];
-    grants.extend(context_grants);
+    // Explicit --context opts these exact local pins into this report only.
+    grants.extend(context_grants.into_iter().map(|mut grant| {
+        grant.actions.insert(Action::Export);
+        grant
+    }));
     let cache = options
         .cache
         .clone()

@@ -2,6 +2,8 @@
 use crate::AnalysisResult;
 use serde::Serialize;
 use std::collections::BTreeSet;
+
+const ARTIFACT_LIMIT: usize = 16 * 1024 * 1024;
 #[derive(Serialize)]
 pub struct ReviewArtifact {
     pub artifact_version: &'static str,
@@ -312,13 +314,45 @@ impl ReviewArtifact {
         if serde_json::to_vec(self)
             .map_err(|_| "Cannot encode bounded LLD artifact")?
             .len()
-            > 16 * 1024 * 1024
+            > ARTIFACT_LIMIT
         {
-            self.lld = None;
-            self.lld_status = "unavailable";
-            self.warnings.push("LLD syntax input exceeds the comparison artifact budget; ordinary scoped source/HLD review is retained and LLD is unavailable".into());
+            self.omit_lld();
         }
         Ok(())
+    }
+
+    fn omit_lld(&mut self) {
+        self.lld = None;
+        self.lld_status = "unavailable";
+        self.warnings.push("LLD syntax input exceeds the comparison artifact budget; ordinary scoped source/HLD review is retained and LLD is unavailable".into());
+    }
+
+    /// Select the actual output profile before rendering HTML or a check draft.
+    /// If LLD is omitted, rebuild the findings, digest and optional story together.
+    pub fn prepare_output(
+        &mut self,
+        result: &AnalysisResult,
+        workspace: bool,
+    ) -> Result<Vec<u8>, String> {
+        self.prepare_bounded(result, workspace, ARTIFACT_LIMIT)
+    }
+
+    pub(crate) fn prepare_bounded(
+        &mut self,
+        result: &AnalysisResult,
+        workspace: bool,
+        limit: usize,
+    ) -> Result<Vec<u8>, String> {
+        loop {
+            let bytes = self.with_analysis(result)?.serialize_envelope(workspace)?;
+            if bytes.len() <= limit {
+                return Ok(bytes);
+            }
+            if self.lld.is_none() {
+                return Err("Review artifact exceeds 16 MiB".into());
+            }
+            self.omit_lld();
+        }
     }
     /// Additive private projection. The historical v1 writer and public allowlist
     /// stay unchanged; absent comparison metadata in old artifacts is unknown.
@@ -363,7 +397,7 @@ impl ReviewArtifact {
 
     pub fn to_json(&self) -> Result<Vec<u8>, String> {
         let bytes = serde_json::to_vec(self).map_err(|_| "Cannot encode review artifact")?;
-        if bytes.len() > 16 * 1024 * 1024 {
+        if bytes.len() > ARTIFACT_LIMIT {
             return Err("Review artifact exceeds 16 MiB".into());
         }
         Ok(bytes)
@@ -391,13 +425,12 @@ impl FinalizedReview<'_> {
     }
 
     pub fn to_json(&self) -> Result<Vec<u8>, String> {
-        self.encode(None)
+        self.encode(false)
     }
 
     /// Opt-in private envelope. Never serve these bytes as a public bundle.
     pub fn workspace_json(&self) -> Result<Vec<u8>, String> {
-        let story = crate::review_overview::Story::new(&self.analysis.review, &self.canonical);
-        self.encode(Some(story.workspace_value()?))
+        self.encode(true)
     }
 
     pub fn architecture_check_draft(
@@ -410,18 +443,23 @@ impl FinalizedReview<'_> {
         Ok(draft)
     }
 
-    fn encode(&self, story: Option<serde_json::Value>) -> Result<Vec<u8>, String> {
-        let bytes = self.serialize_envelope(story)?;
-        if bytes.len() > 16 * 1024 * 1024 {
+    fn encode(&self, workspace: bool) -> Result<Vec<u8>, String> {
+        let bytes = self.serialize_envelope(workspace)?;
+        if bytes.len() > ARTIFACT_LIMIT {
             return Err("Review artifact exceeds 16 MiB".into());
         }
         Ok(bytes)
     }
 
-    fn serialize_envelope(
-        &self,
-        workspace_story: Option<serde_json::Value>,
-    ) -> Result<Vec<u8>, String> {
+    fn serialize_envelope(&self, workspace: bool) -> Result<Vec<u8>, String> {
+        let workspace_story = if workspace {
+            Some(
+                crate::review_overview::Story::new(&self.analysis.review, &self.canonical)
+                    .workspace_value()?,
+            )
+        } else {
+            None
+        };
         #[derive(Serialize)]
         struct WithFindings<'a> {
             #[serde(flatten)]

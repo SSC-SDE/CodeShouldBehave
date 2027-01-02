@@ -406,6 +406,9 @@ pub fn local_repository_id(
 }
 
 pub fn is_worktree_clean(repo: &Path) -> Result<bool, String> {
+    if git(repo, &["rev-parse", "--is-bare-repository"], 64)? == b"true\n" {
+        return Ok(true);
+    }
     // Status may run externally configured clean filters. Never invoke one just
     // to decide whether the operator needs to opt into committed objects only.
     let keys = git(

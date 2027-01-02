@@ -366,7 +366,7 @@ fn run() -> Result<(), String> {
         &demo
     };
     #[cfg(feature = "server")]
-    let artifact = if options.artifact.is_some() || options.check_draft.is_some() {
+    let mut artifact = if options.artifact.is_some() || options.check_draft.is_some() {
         let result = result
             .as_ref()
             .ok_or("Typed artifacts require an actual repository comparison")?;
@@ -400,6 +400,17 @@ fn run() -> Result<(), String> {
             }
         }
         Some(artifact)
+    } else {
+        None
+    };
+    #[cfg(feature = "server")]
+    let output = if let Some(path) = &options.artifact {
+        let artifact = artifact.as_mut().ok_or("Missing typed review artifact")?;
+        let analysis = result.as_ref().ok_or("Missing repository comparison")?;
+        Some((
+            path,
+            artifact.prepare_output(analysis, options.workspace_artifact)?,
+        ))
     } else {
         None
     };
@@ -450,22 +461,13 @@ fn run() -> Result<(), String> {
             path.display()
         );
     }
-    if let Some(path) = &options.artifact {
-        #[cfg(feature = "server")]
-        {
-            let review = finalized.as_ref().ok_or("Missing typed review artifact")?;
-            let bytes = if options.workspace_artifact {
-                review.workspace_json()?
-            } else {
-                review.to_json()?
-            };
-            FileArtifactStorage.write_new(path, &bytes)?;
-        }
-        #[cfg(not(feature = "server"))]
-        {
-            let _ = path;
-            return Err("--artifact requires a build with --features server".into());
-        }
+    #[cfg(feature = "server")]
+    if let Some((path, bytes)) = output {
+        FileArtifactStorage.write_new(path, &bytes)?;
+    }
+    #[cfg(not(feature = "server"))]
+    if options.artifact.is_some() {
+        return Err("--artifact requires a build with --features server".into());
     }
     FileArtifactStorage.write_new(&options.output, rendered.as_bytes())?;
     println!(

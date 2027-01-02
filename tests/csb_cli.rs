@@ -549,6 +549,101 @@ fn summary_formats_are_machine_readable() {
 }
 
 #[test]
+fn bare_repository_is_clean_but_not_a_cli_worktree() {
+    let repo = Repo::new();
+    let scratch = Scratch::new();
+    let bare = scratch.join("mirror.git");
+    repo.git(&["clone", "--bare", ".", bare.to_str().unwrap()]);
+    assert!(flowdiff::is_worktree_clean(&bare).unwrap());
+    let head = repo.git(&["rev-parse", "HEAD"]);
+    let out = scratch.join("out");
+    let result = csb(&[
+        "review",
+        "--repo",
+        bare.to_str().unwrap(),
+        "--base",
+        &head,
+        "--head",
+        &head,
+        "--out-dir",
+        out.to_str().unwrap(),
+    ]);
+    assert_eq!(result.status.code(), Some(2));
+    assert!(stderr(&result).contains("standalone Git worktree"));
+    assert!(!out.exists());
+}
+
+#[test]
+fn explicit_context_is_included_in_the_local_report() {
+    let repo = Repo::new();
+    let context = Repo::new();
+    context.write("src/client.rs", "pub fn consumer() { add(1, 2); }\n");
+    context.commit("consumer");
+    let base = repo.git(&["rev-parse", "HEAD"]);
+    let head = repo.change_and_commit();
+    let scratch = Scratch::new();
+    let manifest = scratch.join("scope.tsv");
+    fs::write(
+        &manifest,
+        format!(
+            "repository\tConsumer\t{}\tHEAD\tsrc/client.rs\t-\n",
+            context.path().display()
+        ),
+    )
+    .unwrap();
+    let out = scratch.join("out");
+    let output = review(
+        &repo,
+        &base,
+        &head,
+        &out,
+        &["--context", manifest.to_str().unwrap()],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        fs::read_to_string(out.join("review.md"))
+            .unwrap()
+            .contains("fn consumer()")
+    );
+    assert!(
+        !fs::read_to_string(out.join("summary.md"))
+            .unwrap()
+            .contains("client.rs")
+    );
+}
+
+#[test]
+fn omitted_patch_marks_every_review_surface_incomplete() {
+    let repo = Repo::new();
+    let base = repo.git(&["rev-parse", "HEAD"]);
+    repo.write(
+        "src/lib.rs",
+        &format!("// {}\nfn updated() {{}}\n", "x".repeat(256 * 1024)),
+    );
+    let head = repo.commit("valid source with a patch over the diff limit");
+    let scratch = Scratch::new();
+    let out = scratch.join("out");
+    let output = review(&repo, &base, &head, &out, &["--summary", "json"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    let summary: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(summary["incomplete"], true);
+    assert_eq!(summary["verdict"]["kind"], "incomplete");
+    for name in ["index.json", "manifest.json"] {
+        let doc: serde_json::Value =
+            serde_json::from_slice(&fs::read(out.join(name)).unwrap()).unwrap();
+        assert_eq!(doc["incomplete"], true, "{name}");
+    }
+    assert!(
+        fs::read_to_string(out.join("summary.md"))
+            .unwrap()
+            .contains("Coverage is incomplete")
+    );
+    let verified = csb(&["verify", "--dir", out.to_str().unwrap()]);
+    assert!(verified.status.success());
+    assert!(stderr(&verified).contains("incomplete"));
+}
+
+#[test]
 fn unsupported_language_exits_one_and_marks_incomplete() {
     let repo = Repo::new();
     let base = repo.git(&["rev-parse", "HEAD"]);

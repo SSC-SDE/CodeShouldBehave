@@ -42,6 +42,12 @@ Rust callers moving from the older source profile must pass current grants to
 `csb_site::emit` and unpack `(manifest, summary)`. For optional design data,
 use `csb_site::emit_with_design(directory, result, grants, design)`.
 
+`--context` includes the selected context in your private local report. Rust
+callers must explicitly grant `Graph`, `Source` and `Export` for the primary
+scope and every included context. If permissions narrow, analyze again with
+a narrower scope before exporting. Missing patches and truncated findings
+mark the review incomplete (exit `1`), even when source indexing succeeded.
+
 ## Legacy source profile
 
 The remaining reference describes the older source tree and v0.6.0 container.

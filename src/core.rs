@@ -142,6 +142,52 @@ impl AnalysisResult {
     pub fn scope(&self) -> &ScopeRecord {
         &self.scope
     }
+
+    pub(crate) fn authorize_site(&self, grants: &[Grant]) -> Result<(), String> {
+        self.authorize(Action::Export, grants, None)?;
+        let scope = self.scope();
+        // Graphs, coverage notes and optional design material can reference
+        // unchanged paths. Never export a wider snapshot under narrower grants.
+        let check = |repository: &crate::RepositoryId, paths: &crate::PathScope| {
+            for action in [Action::Graph, Action::Source, Action::Export] {
+                for root in paths.includes() {
+                    if !grants.iter().any(|grant| {
+                        grant.principal == self.principal
+                            && &grant.repository == repository
+                            && grant.actions.contains(&action)
+                            && grant.paths.allows(root)
+                            && !grant.paths.excludes().any(|excluded| {
+                                paths.allows(excluded)
+                                    && (root == "."
+                                        || excluded
+                                            .strip_prefix(root)
+                                            .is_some_and(|suffix| suffix.starts_with('/')))
+                            })
+                    }) {
+                        return Err("Current grants do not cover the review scope");
+                    }
+                }
+            }
+            Ok(())
+        };
+        check(&scope.primary_repository, &scope.primary_paths)?;
+        for source in &self.review.context {
+            let pin = scope
+                .contexts
+                .iter()
+                .find(|pin| pin.name == source.name && pin.commit.as_str() == source.commit)
+                .ok_or("Context does not match the pinned review")?;
+            check(&pin.repository, &pin.paths)?;
+            if source
+                .files
+                .iter()
+                .any(|file| !pin.paths.allows(&file.path))
+            {
+                return Err("Context evidence outside the pinned scope".into());
+            }
+        }
+        Ok(())
+    }
     pub fn authorize(
         &self,
         action: Action,

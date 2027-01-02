@@ -169,6 +169,74 @@ fn security_domains_do_not_share_architecture_cache_records() {
 }
 
 #[test]
+fn site_export_rechecks_unchanged_graph_and_context_before_writing() {
+    let repo = Repo::new();
+    fs::write(repo.0.join("api.rs"), "fn api() {}\n").unwrap();
+    fs::write(repo.0.join("caller.rs"), "fn caller() { api(); }\n").unwrap();
+    repo.commit("initial");
+    fs::write(repo.0.join("api.rs"), "fn api() -> bool { true }\n").unwrap();
+    repo.commit("api change");
+
+    let context = Repo::new();
+    fs::write(context.0.join("client.rs"), "fn client() { api(); }\n").unwrap();
+    context.commit("context");
+    let manifest = repo.0.join("review.scope");
+    fs::write(
+        &manifest,
+        format!(
+            "repository\tConsumer\t{}\tHEAD\t.\t-\n",
+            context.0.display()
+        ),
+    )
+    .unwrap();
+    let mut input = request(&repo, "HEAD~1", "HEAD", repo.0.join("cache"), access());
+    input.scope.export_allowed = true;
+    input.current_grants[0]
+        .actions
+        .extend([Action::Graph, Action::Export]);
+    let (pins, grants) = prepare_local_context_access(
+        &manifest,
+        input.scope.primary_repository.security_domain(),
+        &input.principal,
+    )
+    .unwrap();
+    input.scope.contexts = pins;
+    input.current_grants.extend(grants);
+    input.context_manifest = Some(manifest);
+    let result = analyze_review(&input, &Cancellation::default()).unwrap();
+    let out = repo.0.join("report");
+    let refuse = |grants: &[Grant]| {
+        assert!(flowdiff::csb_site::emit(&out, &result, grants).is_err());
+        assert!(!out.exists());
+    };
+    let mut current = input.current_grants;
+    refuse(&current);
+    current[1].actions.insert(Action::Export);
+    for index in [0, 1] {
+        for action in [Action::Graph, Action::Source, Action::Export] {
+            let mut narrowed = current.clone();
+            narrowed[index].actions.remove(&action);
+            refuse(&narrowed);
+        }
+        let mut narrowed = current.clone();
+        let path = ["caller.rs", "client.rs"][index];
+        narrowed[index].paths = PathScope::new([".".into()], [path.into()]).unwrap();
+        refuse(&narrowed);
+    }
+    flowdiff::csb_site::emit(&out, &result, &current).unwrap();
+    assert!(
+        fs::read_to_string(out.join("review.md"))
+            .unwrap()
+            .contains("fn client()")
+    );
+    assert!(
+        fs::read_to_string(out.join("review.json"))
+            .unwrap()
+            .contains("caller.rs")
+    );
+}
+
+#[test]
 fn context_revision_must_match_the_authorized_pin() {
     let repo = Repo::new();
     fs::write(repo.0.join("service.rs"), "fn service() {}\n").unwrap();

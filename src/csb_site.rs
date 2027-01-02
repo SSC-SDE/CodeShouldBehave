@@ -2,7 +2,7 @@
 //! from `file://` as well as through `csb serve`; every emitted artifact is
 //! listed in a content-addressed manifest that `csb verify` rechecks.
 
-use crate::analysis::{FileReview, Review};
+use crate::analysis::FileReview;
 use crate::core::{AnalysisResult, Coverage};
 use crate::review_overview::Story;
 use serde_json::{Value, json};
@@ -85,7 +85,7 @@ pub fn emit_with_design(
     design: Option<&DesignArtifacts>,
 ) -> Result<(SiteManifest, String), String> {
     result
-        .authorize(crate::Action::Export, grants, None)
+        .authorize_site(grants)
         .map_err(|error| format!("export refused: {error}"))?;
     // The local site contains full source. It is never a delivery path for
     // hosted or credential-scoped artifacts, even with a matching review ID.
@@ -145,12 +145,18 @@ pub fn incomplete(result: &AnalysisResult) -> bool {
         || coverage.unsupported > 0
         || coverage.failed > 0
         || coverage.deferred > 0
+        || !result.review.warnings.is_empty()
+        || result
+            .review
+            .files
+            .iter()
+            .any(|file| !file.notes.is_empty())
+        || result.canonical.truncated()
 }
 
 pub fn verdict(result: &AnalysisResult) -> (&'static str, &'static str) {
     let review = &result.review;
-    let has_notes = review.files.iter().any(|file| !file.notes.is_empty());
-    if incomplete(result) || has_notes {
+    if incomplete(result) {
         ("incomplete", "Analysis incomplete · Review required")
     } else if review.flow_edits() == 0 && review.impacts.is_empty() {
         (
@@ -208,10 +214,6 @@ fn restricted_summary(result: &AnalysisResult, story: &Story<'_>) -> String {
     )
 }
 
-fn incomplete_for_files(review: &Review) -> bool {
-    review.files.iter().any(|file| !file.notes.is_empty())
-}
-
 fn index_json(result: &AnalysisResult, digest: &str) -> Value {
     let review = &result.review;
     let (kind, label) = verdict(result);
@@ -228,7 +230,7 @@ fn index_json(result: &AnalysisResult, digest: &str) -> Value {
         "scope_version": result.scope_version.as_str(),
         "coverage": coverage_json(&result.coverage),
         "verdict": {"kind": kind, "label": label},
-        "incomplete": incomplete(result) || incomplete_for_files(review),
+        "incomplete": incomplete(result),
         "counts": {
             "files": review.files.len(),
             "flow_edits": review.flow_edits(),
