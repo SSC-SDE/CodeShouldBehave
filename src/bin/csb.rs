@@ -4,9 +4,10 @@
 //! contacts a provider or executes reviewed code.
 
 use flowdiff::{
-    Action, Cancellation, ComparisonMode, Grant, PathScope, PrincipalId, RepositoryId,
-    ReviewRequest, ScopeRecord, ScopeVersion, SecurityDomain, analyze_review, csb_serve, csb_site,
-    is_worktree_clean, prepare_local_context_access, resolve_to_exact_sha,
+    Action, Cancellation, ComparisonMode, Grant, PathScope, PrincipalId, ReviewRequest,
+    ScopeRecord, ScopeVersion, SecurityDomain, analyze_review, csb_serve, csb_site,
+    is_worktree_clean, local_repository_id, prepare_local_context_access, resolve_to_exact_sha,
+    select_local_review_root,
 };
 use std::collections::BTreeSet;
 use std::env;
@@ -49,11 +50,11 @@ fn help() -> &'static str {
     "csb — local behavioral Git review\n\n\
 Usage:\n\
   csb review --repo <path> --base <commit-sha> --head <commit-sha> --out-dir <new-dir>\n\
-             [--merge-base] [--context <scope.json>] [--cache-dir <path>]\n\
+             [--merge-base] [--context <scope.tsv>] [--cache-dir <path>]\n\
              [--design off|auto] [--design-context <accepted-context.json>]\n\
              [--disable-hld] [--disable-lld]\n\
              [--allow-dirty] [--summary check|markdown|json]\n\
-  csb serve --dir <review-dir> [--host <addr>] [--port <port>] [--open]\n\
+  csb serve --dir <review-dir> [--host <addr>] [--port <port>] [--open] [--site-sha256 <digest>]\n\
   csb verify --dir <review-dir>\n\
   csb explain --dir <review-dir> --boundary <hld-change-id|component:<id>> --model <id>\n\
               [--component <component-id>] [--list]\n\
@@ -89,7 +90,7 @@ when a browser refuses local file access.\n"
 fn review_help() -> &'static str {
     "csb review — analyze one exact commit pair\n\n\
 Usage: csb review --repo <path> --base <sha> --head <sha> --out-dir <new-dir>\n\
-                   [--merge-base] [--context <scope.json>] [--cache-dir <path>]\n\
+                   [--merge-base] [--context <scope.tsv>] [--cache-dir <path>]\n\
                    [--design off|auto] [--design-context <accepted-context.json>]\n\
                    [--disable-hld] [--disable-lld]\n\
                    [--allow-dirty] [--summary check|markdown|json]\n"
@@ -97,8 +98,9 @@ Usage: csb review --repo <path> --base <sha> --head <sha> --out-dir <new-dir>\n\
 
 fn serve_help() -> &'static str {
     "csb serve — serve a generated review over local HTTP\n\n\
-Usage: csb serve --dir <review-dir> [--host <addr>] [--port <port>] [--open]\n\
-Defaults: host 127.0.0.1, port 8080.\n"
+Usage: csb serve --dir <review-dir> [--host <addr>] [--port <port>] [--open] [--site-sha256 <digest>]\n\
+Defaults: host 127.0.0.1, port 8080. Local reports contain private source.\n\
+An assembled public site requires its independently trusted --site-sha256 receipt.\n"
 }
 
 fn verify_help() -> &'static str {
@@ -231,11 +233,8 @@ fn exact_id(flag: &str, value: &str) -> Result<(), CliError> {
 }
 
 fn default_cache(repository: &Path) -> PathBuf {
-    let canonical = repository
-        .canonicalize()
-        .unwrap_or_else(|_| repository.to_path_buf());
-    let digest = csb_site::sha256(canonical.to_string_lossy().as_bytes());
-    env::temp_dir().join("csb-cache").join(&digest[..16])
+    let digest = csb_site::sha256(repository.as_os_str().as_encoded_bytes());
+    env::temp_dir().join(format!("csb-cache-{}", &digest[..16]))
 }
 
 #[cfg(not(feature = "server"))]
@@ -284,11 +283,18 @@ fn build_design(
         )
         .map_err(CliError::usage)?,
         DesignMode::Context(path) => {
-            let value = read_design_context(path)?;
+            let mut value = read_design_context(path)?;
             if value["commit"].as_str() != Some(result.proposal.as_str()) {
                 return Err(CliError::usage(
                     "--design-context commit does not match the reviewed --head",
                 ));
+            }
+            // Older local handoffs used the selected directory's basename.
+            // Keep the path-bound identity for analysis and all permission checks.
+            if let Some(name) = repository.file_name().and_then(|name| name.to_str()) {
+                if value["repository"]["name"] == name {
+                    value["repository"]["name"] = result.scope().primary_repository.name().into();
+                }
             }
             value
         }
@@ -483,51 +489,23 @@ fn review(arguments: Vec<String>) -> Result<u8, CliError> {
     let Some(options) = parse_review(arguments)? else {
         return Ok(EXIT_OK);
     };
-    let repository = &options.repository;
-    if !repository.is_dir() {
-        return Err(CliError::usage(format!(
-            "{} is not a Git repository directory",
-            repository.display()
-        )));
+    let repository = select_local_review_root(&options.repository).map_err(CliError::usage)?;
+    if !repository.join(".git").is_dir() {
+        return Err(CliError::usage("review requires a standalone Git worktree"));
     }
-    let clean = is_worktree_clean(repository).map_err(|error| {
-        CliError::usage(format!(
-            "{} is not a readable Git repository: {error}",
-            repository.display()
-        ))
-    })?;
-    if !clean && !options.allow_dirty {
+    if !options.allow_dirty && !is_worktree_clean(&repository).map_err(CliError::usage)? {
         return Err(CliError::usage(
             "the worktree is dirty. Commit or stash changes, or pass --allow-dirty. Analysis always reads committed objects only.",
         ));
     }
     exact_id("--base", &options.base)?;
     exact_id("--head", &options.head)?;
-    let base = resolve_to_exact_sha(repository, &options.base).map_err(CliError::git)?;
-    let head = resolve_to_exact_sha(repository, &options.head).map_err(CliError::git)?;
+    let base = resolve_to_exact_sha(&repository, &options.base).map_err(CliError::git)?;
+    let head = resolve_to_exact_sha(&repository, &options.head).map_err(CliError::git)?;
     if base == head {
         return Err(CliError::usage("--base and --head must differ"));
     }
-    if options.out.exists() {
-        if !options.out.is_dir() {
-            return Err(CliError::usage(format!(
-                "{} exists and is not a directory. Choose a new --out-dir.",
-                options.out.display()
-            )));
-        }
-        let empty = std::fs::read_dir(&options.out)
-            .map_err(|error| {
-                CliError::usage(format!("Cannot read {}: {error}", options.out.display()))
-            })?
-            .next()
-            .is_none();
-        if !empty {
-            return Err(CliError::usage(format!(
-                "{} already exists and is not empty. Choose a new --out-dir.",
-                options.out.display()
-            )));
-        }
-    }
+    csb_site::check_output(&options.out).map_err(CliError::usage)?;
     if let Some(context) = &options.context {
         if !context.is_file() {
             return Err(CliError::usage(format!(
@@ -539,18 +517,8 @@ fn review(arguments: Vec<String>) -> Result<u8, CliError> {
 
     let principal = PrincipalId::new("local-cli-user").map_err(CliError::internal)?;
     let security_domain = SecurityDomain::new("local-cli").map_err(CliError::internal)?;
-    let repository_name = repository
-        .file_name()
-        .and_then(|name| name.to_str())
-        .filter(|name| *name != ".")
-        .unwrap_or("selected-repository");
-    let repository_id = RepositoryId::new(
-        security_domain.clone(),
-        "local-git",
-        "local-user",
-        repository_name,
-    )
-    .map_err(CliError::internal)?;
+    let repository_id =
+        local_repository_id(&repository, security_domain.clone()).map_err(CliError::internal)?;
     let (contexts, context_grants) = if let Some(context) = &options.context {
         prepare_local_context_access(context, &security_domain, &principal)
             .map_err(CliError::usage)?
@@ -576,32 +544,39 @@ fn review(arguments: Vec<String>) -> Result<u8, CliError> {
     let cache = options
         .cache
         .clone()
-        .unwrap_or_else(|| default_cache(repository));
+        .unwrap_or_else(|| default_cache(&repository));
     let request = ReviewRequest {
-        repository: repository.clone(),
+        repository,
         baseline: base,
         proposal: head,
         comparison: options.comparison,
         principal: principal.clone(),
         scope,
-        current_grants: grants.clone(),
+        current_grants: grants,
         context_manifest: options.context.clone(),
         cache_dir: cache,
     };
     let cancellation = Cancellation::default();
     let result = analyze_review(&request, &cancellation)
         .map_err(|error| CliError::git(format!("analysis failed: {error}")))?;
-    result
-        .authorize(Action::Export, &grants, None)
-        .map_err(|error| CliError::internal(format!("export refused: {error}")))?;
-
-    let design = build_design(&options, repository, &result, &grants, &cancellation)?;
-    let manifest =
-        csb_site::emit(&options.out, &result, design.as_ref()).map_err(CliError::internal)?;
+    let design = build_design(
+        &options,
+        &request.repository,
+        &result,
+        &request.current_grants,
+        &cancellation,
+    )?;
+    let (manifest, summary) = csb_site::emit_with_design(
+        &options.out,
+        &result,
+        &request.current_grants,
+        design.as_ref(),
+    )
+    .map_err(CliError::internal)?;
 
     match options.summary {
         SummaryFormat::Check => println!("{}", csb_site::coverage_line(&result)),
-        SummaryFormat::Markdown => print!("{}", csb_site::summary_markdown(&result)),
+        SummaryFormat::Markdown => print!("{summary}"),
         SummaryFormat::Json => {
             let (kind, label) = csb_site::verdict(&result);
             let value = serde_json::json!({
@@ -646,6 +621,7 @@ fn serve(arguments: Vec<String>) -> Result<u8, CliError> {
     let mut host = "127.0.0.1".to_string();
     let mut port = 8080;
     let mut open = false;
+    let mut site_sha256 = None;
     let mut args = arguments.into_iter();
     while let Some(flag) = args.next() {
         match flag.as_str() {
@@ -654,6 +630,7 @@ fn serve(arguments: Vec<String>) -> Result<u8, CliError> {
                 return Ok(EXIT_OK);
             }
             "--open" => open = true,
+            "--site-sha256" => site_sha256 = Some(value(&mut args, "--site-sha256")?),
             "--dir" => directory = Some(PathBuf::from(value(&mut args, "--dir")?)),
             "--host" => host = value(&mut args, "--host")?,
             "--port" => {
@@ -671,7 +648,8 @@ fn serve(arguments: Vec<String>) -> Result<u8, CliError> {
     }
     let directory =
         directory.ok_or_else(|| CliError::usage("serve requires --dir <review-dir>"))?;
-    csb_serve::serve(&directory, &host, port, open).map_err(CliError::usage)?;
+    csb_serve::serve_with_receipt(&directory, &host, port, open, site_sha256.as_deref())
+        .map_err(CliError::usage)?;
     Ok(EXIT_OK)
 }
 

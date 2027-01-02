@@ -279,6 +279,61 @@ pub struct LldReview {
     pub delta: LldDelta,
 }
 
+impl LldReview {
+    pub(crate) fn append_canonical(
+        &self,
+        report: &mut crate::findings::CanonicalReport,
+        scope: &crate::ScopeRecord,
+    ) {
+        let mut index = std::collections::BTreeMap::new();
+        for (side, key, catalog) in [
+            ("before", "lld_before", &self.baseline.catalog),
+            ("after", "lld_after", &self.proposal.catalog),
+        ] {
+            let c = &catalog.coverage;
+            report.profile(
+                key,
+                crate::findings::ProfileCoverage {
+                    complete: c.inventory_complete && c.structure_complete,
+                    indexed: c.indexed,
+                    failed: c.failed,
+                    deferred: c.deferred,
+                    unsupported: c.unsupported,
+                },
+            );
+            for item in &catalog.evidence {
+                index.insert((side, item.id.as_str()), item);
+            }
+        }
+        for change in self
+            .delta
+            .changes
+            .iter()
+            .chain(&self.delta.possible_callers)
+        {
+            let mut evidence = Vec::new();
+            for (side, ids) in [
+                ("before", &change.before_evidence_ids),
+                ("after", &change.after_evidence_ids),
+            ] {
+                for id in ids {
+                    if let Some(item) = index.get(&(side, id.as_str())).and_then(|item| {
+                        item.canonical(scope, side, LLD_GENERATOR_VERSION, &change.logical_key)
+                    }) {
+                        evidence.push(item);
+                    }
+                }
+            }
+            report.advisory(
+                &change.id,
+                "lld_structure_candidate",
+                change.resolution == "observed_structure" && change.classification == "modified",
+                evidence,
+            );
+        }
+    }
+}
+
 pub fn validate_lld_design(
     version: &DesignVersion,
     scope: &crate::ScopeRecord,

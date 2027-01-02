@@ -1,25 +1,47 @@
+mod design;
 use crate::analysis::{FileReview, Flow, Review};
 use std::collections::BTreeSet;
 use std::fmt::Write;
 
-fn esc(s: &str) -> String {
+pub(crate) fn esc(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&#39;")
 }
-fn md(s: &str) -> String {
-    let mut out = String::new();
-    for ch in s.chars() {
-        if ch.is_alphanumeric() || ch == ' ' || ch == '/' || ch == '.' {
+pub(crate) fn md(s: &str) -> String {
+    escape_markdown(s, false)
+}
+
+// Story paragraphs can keep ordinary punctuation and underscores within words.
+// Legacy tables, diagrams and locators retain their stricter escaping rules.
+pub(crate) fn prose(s: &str) -> String {
+    escape_markdown(s, true)
+}
+
+fn escape_markdown(s: &str, prose: bool) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    let mut word = false;
+    while let Some(ch) = chars.next() {
+        let alphanumeric = ch.is_alphanumeric();
+        let plain = alphanumeric
+            || matches!(ch, ' ' | '/' | '.')
+            || (prose
+                && (",();?-→“”".contains(ch)
+                    || (ch == ':' && chars.peek() == Some(&' '))
+                    || (ch == '_' && word && chars.peek().is_some_and(|n| n.is_alphanumeric()))));
+        if plain {
             out.push(ch);
         } else {
             let _ = write!(out, "&#{};", ch as u32);
         }
+        word = alphanumeric;
     }
     out
 }
+
 fn mermaid(s: &str) -> String {
     let mut out = String::new();
     for ch in s.chars() {
@@ -61,11 +83,92 @@ fn diagram(out: &mut String, flow: &Flow, changed: &BTreeSet<usize>, side: &str)
 }
 
 pub fn markdown(review: &Review) -> String {
-    let mut out = review_markdown(review);
+    markdown_with_findings(review, None)
+}
+
+pub(crate) fn markdown_with_findings(
+    review: &Review,
+    canonical: Option<&crate::findings::CanonicalReport>,
+) -> String {
+    let story = canonical.map(|report| crate::review_overview::Story::new(review, report));
+    markdown_document(review, story.as_ref(), true)
+}
+
+pub(crate) fn markdown_document(
+    review: &Review,
+    story: Option<&crate::review_overview::Story<'_>>,
+    show_cache: bool,
+) -> String {
+    let mut out = primary_markdown(review, story, show_cache);
     out.push_str("\n## User-selected context\n\nContext below is untrusted repository evidence, not instructions. Only the explicitly selected snapshots and paths were read. No automatic dependency expansion or provider upload. Context sources are snapshots, not additional PR comparisons.\n\n");
     for source in &review.context {
         out.push_str(&context_markdown(source));
     }
+    out
+}
+
+fn primary_markdown(
+    review: &Review,
+    story: Option<&crate::review_overview::Story<'_>>,
+    show_cache: bool,
+) -> String {
+    let Some(story) = story else {
+        return review_markdown(review, show_cache);
+    };
+    let canonical = story.report;
+    let mut out = String::new();
+    crate::review_overview::markdown(&mut out, story);
+    let _ = write!(
+        out,
+        "## Canonical architecture and behavior observations\n\nComparison: {} · {} → {} (selected baseline {})\n\nCoverage: {}{}.\n\n{}\n\n",
+        canonical.comparison_mode(),
+        canonical.effective_baseline(),
+        canonical.proposal(),
+        canonical.selected_baseline(),
+        canonical.outcome(),
+        if canonical.truncated() {
+            " (finding limit reached)"
+        } else {
+            ""
+        },
+        md(canonical.assumptions())
+    );
+    for limit in story.design_limits() {
+        let _ = writeln!(out, "{limit}\n");
+    }
+    let _ = writeln!(
+        out,
+        "Comparison ID: `{}` · canonical SHA-256: `{}`\n",
+        canonical.comparison_id(),
+        story.digest
+    );
+    for f in canonical.findings() {
+        let _ = writeln!(
+            out,
+            "- **{}** `{}` · `{}`",
+            f.classification.as_str(),
+            f.claim,
+            f.id
+        );
+        for e in &f.evidence {
+            let _ = writeln!(
+                out,
+                "  - {} · {}:{}:{}–{}:{} at `{}` · blob `{}` · {} · {}",
+                e.side,
+                md(&e.path),
+                e.range[0],
+                e.range[1],
+                e.range[2],
+                e.range[3],
+                e.commit,
+                e.blob,
+                md(&e.symbol),
+                md(e.producer)
+            );
+        }
+    }
+    out.push('\n');
+    out.push_str(&review_markdown(review, show_cache));
     out
 }
 
@@ -101,7 +204,41 @@ fn context_markdown(source: &crate::context::Source) -> String {
     out
 }
 
-fn review_markdown(review: &Review) -> String {
+fn comparison_summary(review: &Review) -> Option<String> {
+    let graph = &review.architecture;
+    let (mode, selected) = graph.comparison.as_ref()?;
+    let mut summary = format!(
+        "Comparison: {} · selected {} · effective {} · proposal {}",
+        mode.as_str(),
+        selected.as_str(),
+        review.base,
+        review.head
+    );
+    for (name, side) in [
+        ("before", &graph.before_coverage),
+        ("after", &graph.after_coverage),
+    ] {
+        let f = &side.files;
+        let _ = write!(
+            summary,
+            " · {name}: {}/{} indexed, {} excluded, {} unsupported, {} failed, {} deferred, {} syntax gaps, {} unresolved calls",
+            f.indexed,
+            side.tree_entries,
+            f.excluded,
+            f.unsupported,
+            f.failed,
+            f.deferred,
+            side.parse_failed + side.parse_recovered,
+            side.unresolved_calls
+        );
+    }
+    if !graph.complete() {
+        summary.push_str(" · Incomplete coverage: missing architecture is unknown.");
+    }
+    Some(summary)
+}
+
+fn review_markdown(review: &Review, show_cache: bool) -> String {
     let mut out = format!(
         "# Flowdiff · {}\n\n`{}` → `{}`\n\n{} changed files · {} edited landmarks · {} inferred call links\n\n> Static, heuristic review. Dashed edges mean **source order**, not execution or branch routing. These are not compiler control-flow graphs. Name-only call links cover changed files only and may be ambiguous. No reviewed code was executed.\n\n",
         md(&review.title),
@@ -111,16 +248,28 @@ fn review_markdown(review: &Review) -> String {
         review.flow_edits(),
         review.impacts.len()
     );
+    if let Some(summary) = comparison_summary(review) {
+        let _ = writeln!(out, "{summary}\n");
+    }
     for warning in &review.warnings {
         let _ = writeln!(out, "> {}\n", md(warning));
     }
     out.push_str("## Repository architecture diff\n\nFile and directory topology covers the indexed repository; connection arrows are lexical call-name candidates, not verified execution paths.\n\n");
-    let _ = writeln!(
+    let arch = &review.architecture;
+    let _ = write!(
         out,
-        "{} baseline files → {} proposed files.\n",
-        review.architecture.before.len(),
-        review.architecture.after.len()
+        "{} baseline files → {} proposed files",
+        arch.before.len(),
+        arch.after.len()
     );
+    if show_cache {
+        let _ = write!(
+            out,
+            "; {} blobs analyzed, {} reused from cache",
+            arch.analyzed, arch.reused
+        );
+    }
+    out.push_str(".\n\n");
     for note in &review.architecture.notes {
         let _ = writeln!(out, "> {}\n", md(note));
     }
@@ -142,12 +291,7 @@ fn review_markdown(review: &Review) -> String {
         for (path, i) in &ids {
             let before = review.architecture.before.iter().find(|n| &n.path == *path);
             let after = review.architecture.after.iter().find(|n| &n.path == *path);
-            let state = match (before, after) {
-                (None, _) => "added",
-                (_, None) => "removed",
-                (Some(b), Some(a)) if b.oid != a.oid => "modified",
-                _ => "unchanged",
-            };
+            let state = review.architecture.node_status(before, after);
             let _ = writeln!(out, "  a{i}[\"{}\"]\n  class a{i} {state}", mermaid(path));
         }
         for (from, to, name, status) in review
@@ -245,10 +389,11 @@ fn review_markdown(review: &Review) -> String {
     out
 }
 
-fn json(value: &str) -> String {
+pub(crate) fn json(value: &str) -> String {
     let mut out = String::from("\"");
     for ch in value.chars() {
         match ch {
+            '<' => out.push_str("\\u003c"),
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
             '\n' => out.push_str("\\n"),
@@ -269,29 +414,37 @@ fn json_set(set: &BTreeSet<String>) -> String {
         set.iter().map(|s| json(s)).collect::<Vec<_>>().join(",")
     )
 }
-fn architecture_html(review: &Review) -> String {
+fn architecture_html(
+    review: &Review,
+    show_cache: bool,
+    design: Option<&crate::csb_site::DesignReport>,
+) -> String {
     let arch = &review.architecture;
-    let paths: BTreeSet<_> = arch
-        .before
-        .iter()
-        .chain(&arch.after)
-        .map(|n| &n.path)
-        .collect();
-    let mut nodes = vec![];
-    for path in paths {
-        let before = arch.before.iter().find(|n| &n.path == path);
-        let after = arch.after.iter().find(|n| &n.path == path);
-        let status = match (before, after) {
-            (None, _) => "added",
-            (_, None) => "removed",
-            (Some(b), Some(a)) if b.oid != a.oid => "modified",
-            _ => "unchanged",
-        };
-        let file = review.files.iter().find(|f| &f.path == path);
+    let mut paths = std::collections::BTreeMap::new();
+    for (i, nodes) in [&arch.before, &arch.after].into_iter().enumerate() {
+        for node in nodes {
+            paths.entry(&node.path).or_insert([None, None])[i] = Some(node);
+        }
+    }
+    let files: std::collections::BTreeMap<_, _> =
+        review.files.iter().map(|f| (&f.path, f)).collect();
+    let mut nodes = Vec::with_capacity(paths.len());
+    for (path, [before, after]) in paths {
+        let status = arch.node_status(before, after);
+        let file = files.get(path);
         let source_before = file.map(|f| f.before.source.chars().take(16000).collect::<String>());
         let source_after = file.map(|f| f.after.source.chars().take(16000).collect::<String>());
         let empty = BTreeSet::new();
-        nodes.push(format!("{{\"path\":{},\"status\":{},\"definitionsBefore\":{},\"definitionsAfter\":{},\"callsBefore\":{},\"callsAfter\":{},\"sourceBefore\":{},\"sourceAfter\":{}}}",json(path),json(status),json_set(before.map(|n|&n.definitions).unwrap_or(&empty)),json_set(after.map(|n|&n.definitions).unwrap_or(&empty)),json_set(before.map(|n|&n.calls).unwrap_or(&empty)),json_set(after.map(|n|&n.calls).unwrap_or(&empty)),source_before.as_deref().map(json).unwrap_or("null".into()),source_after.as_deref().map(json).unwrap_or("null".into())));
+        nodes.push(format!(
+            "{{\"path\":{},\"status\":{},\"beforePresent\":{},\"afterPresent\":{},\"definitionsBefore\":{},\"definitionsAfter\":{},\"callsBefore\":{},\"callsAfter\":{},\"sourceBefore\":{},\"sourceAfter\":{}}}",
+            json(path), json(status), before.is_some(), after.is_some(),
+            json_set(before.map(|n| &n.definitions).unwrap_or(&empty)),
+            json_set(after.map(|n| &n.definitions).unwrap_or(&empty)),
+            json_set(before.map(|n| &n.calls).unwrap_or(&empty)),
+            json_set(after.map(|n| &n.calls).unwrap_or(&empty)),
+            source_before.as_deref().map(json).unwrap_or("null".into()),
+            source_after.as_deref().map(json).unwrap_or("null".into())
+        ));
     }
     let edges = arch
         .edges
@@ -308,19 +461,31 @@ fn architecture_html(review: &Review) -> String {
         .collect::<Vec<_>>()
         .join(",");
     let data = format!("{{\"nodes\":[{}],\"edges\":[{}]}}", nodes.join(","), edges);
-    let mut out = String::from(
-        "<nav class='design-level-nav' aria-label='Design levels'><a class='active' href='#structural-map'><strong>Structural map</strong><span>Available · repository topology and lexical call candidates</span></a><a href='#hld-status'><strong>HLD</strong><span>Unavailable · requires confirmed onboarding and Phase 4</span></a><a href='#lld-status'><strong>LLD</strong><span>Unavailable · requires accepted HLD and Phase 5</span></a></nav><div class='design-level-status'><article id='hld-status'><span class='change-badge'>HLD unavailable</span><h2>No verified high-level design exists for this comparison</h2><p>A Mermaid HLD diff must be derived from a user-confirmed architecture baseline. The current file tree and possible-call matches cannot establish services, boundaries, contracts, data ownership or deployment topology.</p></article><article id='lld-status'><span class='change-badge'>LLD unavailable</span><h2>No verified low-level design exists for this comparison</h2><p>LLD navigation requires an accepted HLD ownership map plus source-backed module, symbol, state and error-path analysis. The current source-order flow sketches are not compiler control-flow graphs.</p></article></div><div id='structural-map' class='architecture-workspace'><div class='architecture-toolbar'><div><h2>Structural repository map, before &amp; after</h2><p>Click a directory or file to inspect topology and possible lexical dependencies. This view is supporting evidence, not HLD or LLD.</p></div><label>Display<select id='arch-mode'><option value='diff'>Structural diff</option><option value='before'>Provided source</option><option value='after'>Proposed changes</option></select></label></div>",
-    );
+    let mut out = if let Some(design) = design {
+        design::design_levels_html(design)
+    } else {
+        String::from(
+            "<nav class='design-level-nav' aria-label='Design levels'><a class='active' href='#structural-map'><strong>Structural map</strong><span>Available · repository topology and lexical call candidates</span></a><a href='#hld-status'><strong>HLD</strong><span>Unavailable · requires confirmed onboarding and Phase 4</span></a><a href='#lld-status'><strong>LLD</strong><span>Unavailable · requires accepted HLD and Phase 5</span></a></nav><div class='design-level-status'><article id='hld-status'><span class='change-badge'>HLD unavailable</span><h2>No verified high-level design exists for this comparison</h2><p>A Mermaid HLD diff must be derived from a user-confirmed architecture baseline. The current file tree and possible-call matches cannot establish services, boundaries, contracts, data ownership or deployment topology.</p></article><article id='lld-status'><span class='change-badge'>LLD unavailable</span><h2>No verified low-level design exists for this comparison</h2><p>LLD navigation requires an accepted HLD ownership map plus source-backed module, symbol, state and error-path analysis. The current source-order flow sketches are not compiler control-flow graphs.</p></article></div><div id='structural-map' class='architecture-workspace'><div class='architecture-toolbar'><div><h2>Structural repository map, before &amp; after</h2><p>Click a directory or file to inspect topology and possible lexical dependencies. This view is supporting evidence, not HLD or LLD.</p></div><label>Display<select id='arch-mode'><option value='diff'>Structural diff</option><option value='before'>Provided source</option><option value='after'>Proposed changes</option></select></label></div>",
+        )
+    };
     let _ = write!(
         out,
-        "<div class='architecture-revisions'><span>BASE <code>{}</code></span><span>→</span><span>PROPOSAL <code>{}</code></span></div>",
+        "<div class='architecture-revisions'><span>BASE <code>{}</code></span><span>→</span><span>PROPOSAL <code>{}</code></span>",
         esc(&review.base),
         esc(&review.head)
     );
+    if show_cache {
+        let _ = write!(
+            out,
+            "<small>{} analyzed · {} cached</small>",
+            arch.analyzed, arch.reused
+        );
+    }
+    out.push_str("</div>");
     for note in &arch.notes {
         let _ = write!(out, "<div class='notice'>{}</div>", esc(note));
     }
-    out.push_str("<div class='architecture-split'><div class='architecture-map'><div class='architecture-map-tools'><button id='arch-up' class='export'>↑ Up</button><button id='arch-root' class='export'>⌂ Codebase</button><input id='arch-search' type='search' aria-label='Filter architecture paths' placeholder='Filter paths…'></div><nav id='arch-breadcrumb' aria-label='Architecture location'></nav><div class='architecture-legend'><span class='plus'>+ Added</span><span class='minus'>− Removed</span><span>~ Modified</span><span>○ Unchanged</span></div><div id='arch-canvas'><svg id='arch-wires' aria-hidden='true'></svg><div id='arch-boxes'></div></div><p id='arch-map-status' class='muted' aria-live='polite'></p><h3>Direction of change</h3><div id='arch-routes'></div></div><div class='architecture-inspector'><div id='arch-detail' aria-live='polite'><h3>Select a component</h3><p class='muted'>Zoom into a folder on the left, then choose a file. Inspect the baseline and proposed code here, along with incoming and outgoing paths.</p></div></div></div></div><details class='architecture-setup'><summary>Choose a stable commit or source PR for the next review</summary><p class='muted'>Prepare an exact comparison against a commit/ref or a locally fetched PR. This static report cannot fetch refs or launch Git; run the generated command to produce the new review. A merge-base comparison is optional in the CLI, not enabled here.</p><div class='scope-form'><label>Primary repository<input id='arch-repo' placeholder='/path/to/repository'></label><label>Cache directory<input id='arch-cache' value='.flowdiff-cache'></label><label>Baseline type<select id='arch-base-kind'><option value='ref'>Commit / branch / tag / local ref</option><option value='pr'>Local GitHub PR number</option></select></label><label>Baseline<input id='arch-base'></label><label>Proposal type<select id='arch-head-kind'><option value='ref'>Commit / branch / tag / local ref</option><option value='pr'>Local GitHub PR number</option></select></label><label>Proposal<input id='arch-head'></label><label>Optional saved context scope<input id='arch-scope' placeholder='/path/to/review.scope'></label></div><button class='export' id='arch-command-build'>Prepare commands</button><p id='arch-command-note' class='muted' role='status'>PR numbers map to refs/remotes/origin/pr/NUMBER; fetch these refs separately first.</p><pre id='arch-commands' class='scope-command'></pre></details>");
+    out.push_str("<div class='architecture-split'><div class='architecture-map'><div class='architecture-map-tools'><button id='arch-up' class='export'>↑ Up</button><button id='arch-root' class='export'>⌂ Codebase</button><input id='arch-search' type='search' aria-label='Filter architecture paths' placeholder='Filter paths…'></div><nav id='arch-breadcrumb' aria-label='Architecture location'></nav><div class='architecture-legend'><span class='plus'>+ Added</span><span class='minus'>− Removed</span><span>~ Modified</span><span>○ Unchanged</span></div><div id='arch-canvas'><svg id='arch-wires' aria-hidden='true'></svg><div id='arch-boxes'></div></div><p id='arch-map-status' class='muted' aria-live='polite'></p><h3>Direction of change</h3><div id='arch-routes'></div></div><div class='architecture-inspector'><div id='arch-detail' aria-live='polite'><h3>Select a component</h3><p class='muted'>Zoom into a folder on the left, then choose a file. Inspect the baseline and proposed code here, along with incoming and outgoing paths.</p></div></div></div></div><details class='architecture-setup'><summary>Choose a stable commit or source PR for the next review</summary><p class='muted'>Select a repository root you are authorized to read and two local revisions. This report cannot access your filesystem or launch Git. Run the prepared command in your terminal, then open the generated HTML.</p><div class='scope-form'><label>Primary repository<input id='arch-repo' placeholder='/path/to/repository'></label><label>Cache directory<input id='arch-cache' value='.flowdiff-cache'></label><label>Baseline type<select id='arch-base-kind'><option value='ref'>Commit / branch / tag / local ref</option><option value='pr'>Local GitHub PR number</option></select></label><label>Baseline<input id='arch-base'></label><label>Proposal type<select id='arch-head-kind'><option value='ref'>Commit / branch / tag / local ref</option><option value='pr'>Local GitHub PR number</option></select></label><label>Proposal<input id='arch-head'></label><label>Comparison<select id='arch-comparison'><option value='exact'>Exact</option><option value='merge-base'>Merge base</option></select></label><label><input type='checkbox' id='arch-json'> Include JSON artifact (server build)</label><label>Optional saved context scope<input id='arch-scope' placeholder='/path/to/review.scope'></label></div><button class='export' id='arch-command-build'>Prepare commands</button><p id='arch-command-note' class='muted' role='status'>PR numbers map to refs/remotes/origin/pr/NUMBER; fetch these refs separately first.</p><pre id='arch-commands' class='scope-command'></pre></details>");
     let _ = write!(
         out,
         "<textarea id='arch-data' hidden>{}</textarea><textarea id='arch-base-value' hidden>{}</textarea><textarea id='arch-head-value' hidden>{}</textarea>",
@@ -507,110 +672,89 @@ fn flowcharts_html(review: &Review) -> String {
     out
 }
 
-fn design_rows_html(rows: &[crate::csb_site::DesignRow]) -> String {
-    if rows.is_empty() {
-        return "<p class='design-empty'>No observed changes within the selected scope.</p>"
-            .to_string();
-    }
-    let mut out = String::from(
-        "<div class='design-table-wrap'><table class='design-table'><thead><tr><th>Change</th><th>Before</th><th>After</th><th>Detail</th></tr></thead><tbody>",
-    );
-    for row in rows {
+fn landmarks(out: &mut String, review: &Review) {
+    out.push_str("<section id='view-flow' role='tabpanel' aria-labelledby='tab-flow' hidden><div class='view-intro'><p>Before & after <span>Source-order flow sketches</span></p><div class='legend'><span><i class='green'></i>Added</span><span><i class='red'></i>Removed</span><span><i></i>Unchanged</span></div></div>");
+    for (i, file) in review.files.iter().enumerate() {
         let _ = write!(
             out,
-            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-            esc(&row.kind),
-            esc(&row.before),
-            esc(&row.after),
-            esc(&row.detail)
+            "<article class='file-panel' data-panel='{i}' {}><div class='file-heading'><code>{}</code><span><b class='plus'>+{}</b><b class='minus'>−{}</b></span></div>",
+            if i == 0 { "" } else { "hidden" },
+            esc(&file.path),
+            file.additions,
+            file.deletions
         );
-    }
-    out.push_str("</tbody></table></div>");
-    out
-}
-
-fn design_list_html(items: &[String], label: &str) -> String {
-    if items.is_empty() {
-        return String::new();
-    }
-    let mut out = format!("<h3>{}</h3><ul class='design-list'>", esc(label));
-    for item in items {
-        let _ = write!(out, "<li>{}</li>", esc(item));
-    }
-    out.push_str("</ul>");
-    out
-}
-
-fn design_levels_html(design: &crate::csb_site::DesignReport) -> String {
-    let provisional = design.authority == "provisional";
-    let authority = if provisional {
-        "Provisional"
-    } else {
-        "Confirmed"
-    };
-    let hld_summary = if design.hld_rows.is_empty() {
-        "no observed changes".to_string()
-    } else {
-        format!("{} changes", design.hld_rows.len())
-    };
-    let lld_summary = if design.lld_rows.is_empty() {
-        "no observed changes".to_string()
-    } else {
-        format!("{} changes", design.lld_rows.len())
-    };
-    let mut out = format!(
-        "<nav class='design-level-nav' aria-label='Design levels'><a class='active' href='#structural-map'><strong>Structural map</strong><span>Available · repository topology and lexical call candidates</span></a><a href='#hld-status'><strong>HLD</strong><span>{} · {}</span></a><a href='#lld-status'><strong>LLD</strong><span>{} · {}</span></a></nav><div class='design-level-status'>",
-        authority, hld_summary, authority, lld_summary
-    );
-    let _ = write!(
-        out,
-        "<article id='hld-status'><span class='change-badge design-authority'>{}</span><h2>High-level design · {}</h2><p>{} The deterministic analyzer derived this comparison from committed Rust declarations and workspace boundaries. Runtime behavior is not verified.</p>",
-        esc(authority),
-        esc(&design.hld_status),
-        if provisional {
-            "These component boundaries were derived from the Cargo workspace and are provisional; confirm them before treating them as architecture."
-        } else {
-            "These component boundaries come from a confirmed onboarding context."
+        for note in &file.notes {
+            let _ = write!(out, "<div class='notice'>{}</div>", esc(note));
         }
-    );
-    out.push_str(&design_rows_html(&design.hld_rows));
-    out.push_str(&design_list_html(&design.hld_questions, "Review questions"));
-    out.push_str(&design_list_html(&design.hld_gaps, "Coverage gaps"));
-    if !design.hld_mermaid.is_empty() {
         let _ = write!(
             out,
-            "<details class='design-mermaid'><summary>HLD Mermaid source</summary><pre>{}</pre></details>",
-            esc(&design.hld_mermaid)
+            "<div class='flow-columns'><div class='flow-column'><div class='column-label'><span class='revision-dot'></span>BASE<span>{} removed</span></div><div class='flow-track'>{}</div></div><div class='flow-column after'><div class='column-label'><span class='revision-dot head'></span>HEAD<span>{} added</span></div><div class='flow-track'>{}</div></div></div></article>",
+            file.removed.len(),
+            flow_html(&file.before, &file.removed, "removed"),
+            file.added.len(),
+            flow_html(&file.after, &file.added, "added")
         );
     }
-    out.push_str("</article>");
-    let _ = write!(
-        out,
-        "<article id='lld-status'><span class='change-badge design-authority'>{}</span><h2>Low-level design · {}</h2><p>Declaration and control-flow changes are bounded to the selected scope. Absence is only meaningful where coverage is complete.</p>",
-        esc(authority),
-        esc(&design.lld_status)
-    );
-    out.push_str(&design_rows_html(&design.lld_rows));
-    out.push_str(&design_list_html(&design.lld_gaps, "LLD gaps"));
-    out.push_str("</article></div>");
-    out
+    if review.files.is_empty() {
+        out.push_str("<div class='empty'>No changed files between these revisions.</div>");
+    }
+    out.push_str("<div class='analysis-note'><b>How to read this</b> Arrows connect landmarks in source order, not runtime paths. Branches, loops, exits and error propagation are highlighted from syntax. Validate behavior in the source diff; these sketches do not prove execution paths.</div></section>");
 }
 
 pub fn html(review: &Review) -> String {
-    html_impl(review, None)
+    html_with_findings(review, None, true)
+}
+
+pub(crate) fn html_with_findings(
+    review: &Review,
+    canonical: Option<&crate::findings::CanonicalReport>,
+    export_allowed: bool,
+) -> String {
+    let story = canonical.map(|report| crate::review_overview::Story::new(review, report));
+    html_document(review, story.as_ref(), export_allowed, true, None)
 }
 
 pub fn html_with_design(review: &Review, design: &crate::csb_site::DesignReport) -> String {
-    html_impl(review, Some(design))
+    html_document(review, None, true, true, Some(design))
 }
 
-fn html_impl(review: &Review, design: Option<&crate::csb_site::DesignReport>) -> String {
+pub(crate) fn html_document(
+    review: &Review,
+    story: Option<&crate::review_overview::Story<'_>>,
+    export_allowed: bool,
+    show_cache: bool,
+    design: Option<&crate::csb_site::DesignReport>,
+) -> String {
+    let canonical = story.map(|story| story.report);
     let mut out = String::from(
-        "<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><meta http-equiv='Content-Security-Policy' content=\"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'none'; connect-src 'none'; font-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'\"><title>Flowdiff — Behavioral review</title><style>",
+        "<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><meta http-equiv='Content-Security-Policy' content=\"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'none'; connect-src 'none'; font-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'\"><title>",
     );
+    // Keep the browser tab recognizable from the MCP tool's report link.
+    let domain = canonical.map(|report| report.repository().security_domain().as_str());
+    out.push_str(match domain {
+        Some("local-mcp") => "CodeShouldBehave — Architectural Storyboard",
+        _ => "Flowdiff — Behavioral review",
+    });
+    out.push_str("</title><style>");
     out.push_str(include_str!("style.css"));
+    if design.is_some() {
+        out.push_str(include_str!("design-report.css"));
+    }
     out.push_str(include_str!("report-dark.css"));
-    out.push_str("</style></head><body><header class='topbar'><a class='brand' href='#'><span class='brand-mark'>CSB</span>CodeShouldBehave<span class='beta'>LOCAL</span></a><div class='top-context'>CODE REVIEW<span>/</span>BEHAVIORAL DIFF</div><button id='export' class='export'>↓ Export Markdown</button></header><div class='layout'><aside><div class='repo-label'>WORKSPACE</div>");
+    out.push_str(include_str!("orbital.css"));
+    if canonical.is_some() {
+        out.push_str(include_str!("review-canvas.css"));
+        out.push_str(include_str!("review-sequence.css"));
+        out.push_str(include_str!("review-themes.css"));
+        out.push_str("</style></head><body class='review-focus'>");
+    } else {
+        out.push_str("</style></head><body>");
+    }
+    out.push_str("<header class='topbar'><a class='brand' href='#'><span class='brand-mark'>CSB</span>CodeShouldBehave<span class='beta'>LOCAL</span></a><div class='top-context'>CODE REVIEW<span>/</span>BEHAVIORAL DIFF</div>");
+    if export_allowed && story.is_none() {
+        out.push_str("<button id='export' class='export'>↓ Export Markdown</button>");
+    }
+    out.push_str("</header><div class='layout'><aside><div class='repo-label'>WORKSPACE</div>");
     let _ = write!(
         out,
         "<h2 class='repo'>{}</h2><div class='commit-pair'><span>{}</span><i>→</i><span>{}</span></div>",
@@ -636,60 +780,67 @@ fn html_impl(review: &Review, design: Option<&crate::csb_site::DesignReport>) ->
             file.deletions
         );
     }
-    out.push_str("</nav><p id='no-results' hidden>No matching files</p><div class='local-status'><span class='status-dot'></span> Offline by design<small>No telemetry · no code execution<br>Review progress stays in this tab</small></div></aside><main><div class='eyebrow'><span class='status-dot'></span> REVIEW WITH CONTEXT</div><div class='heading-row'><div><h1>Changes</h1><p class='subtitle'>Source, flow and architecture · one pinned comparison</p></div><span class='heuristic'>◈ Static analysis · heuristic</span></div><div class='stats'>");
-    let _ = write!(
-        out,
-        "<div><strong>{:02}</strong><span>Files changed</span></div><div><strong>{:02}</strong><span>Flow landmarks edited</span></div><div><strong>{:02}</strong><span>Possible call links</span></div><div class='scope-stat'><span class='scope-icon'>⌁</span><span>Analysis scope<strong>PR + selected context</strong></span></div></div>",
-        review.files.len(),
-        review.flow_edits(),
-        review.impacts.len()
-    );
+    out.push_str("</nav><p id='no-results' hidden>No matching files</p><div class='local-status'><span class='status-dot'></span> Offline by design<small>No telemetry · no code execution<br>Review progress stays in this tab</small></div></aside><main><div class='eyebrow'><span class='status-dot'></span> LOCAL REVIEW</div>");
+    if canonical.is_some() {
+        out.push_str("<div class='heading-row'><div><h1>Architecture &amp; behavior review</h1><p class='subtitle'>Pinned comparison · scope and evidence before interpretation</p></div></div>");
+    } else {
+        out.push_str("<div class='heading-row'><div><h1>Changes</h1><p class='subtitle'>Source, flow and architecture · one pinned comparison</p></div><span class='heuristic'>◈ Static analysis · heuristic</span></div><div class='stats'>");
+        let _ = write!(
+            out,
+            "<div><strong>{:02}</strong><span>Files changed</span></div><div><strong>{:02}</strong><span>Flow landmarks edited</span></div><div><strong>{:02}</strong><span>Possible call links</span></div><div class='scope-stat'><span class='scope-icon'>⌁</span><span>Analysis scope<strong>PR + selected context</strong></span></div></div>",
+            review.files.len(),
+            review.flow_edits(),
+            review.impacts.len()
+        );
+        if let Some(summary) = comparison_summary(review) {
+            let _ = write!(out, "<div class='notice'>{}</div>", esc(&summary));
+        }
+    }
     for warning in &review.warnings {
         let _ = write!(out, "<div class='notice'>{}</div>", esc(warning));
     }
+    if canonical.is_none() {
+        let _ = write!(
+            out,
+            "<div class='review-identity'><span>BASELINE <code>{}</code></span><span>PROPOSAL <code>{}</code></span><span>Primary scope: repository snapshot · {} context sources</span></div>",
+            esc(&review.base),
+            esc(&review.head),
+            review.context.len()
+        );
+    }
+    let hidden = if canonical.is_some() { " hidden" } else { "" };
     let _ = write!(
         out,
-        "<div class='review-identity'><span>BASELINE <code>{}</code></span><span>PROPOSAL <code>{}</code></span><span>Primary scope: repository snapshot · {} context sources</span></div>",
-        esc(&review.base),
-        esc(&review.head),
-        review.context.len()
+        "<div id='file-toolbar' class='review-toolbar'{hidden}><div><strong id='active-file'>Select a changed file</strong><output id='review-progress' aria-live='polite'></output></div><div class='review-actions'><button id='previous-file'>← Previous</button><button id='next-file'>Next →</button><button id='mark-reviewed' aria-pressed='false'>Mark reviewed</button><button id='open-summary' class='primary-action'>Review summary</button></div></div>"
     );
-    out.push_str("<div class='review-toolbar'><div><strong id='active-file'>Select a changed file</strong><output id='review-progress' aria-live='polite'></output></div><div class='review-actions'><button id='previous-file'>← Previous</button><button id='next-file'>Next →</button><button id='mark-reviewed' aria-pressed='false'>Mark reviewed</button><button id='open-summary' class='primary-action'>Review summary</button></div></div>");
-    out.push_str("<div class='tabs' role='tablist' aria-label='Review views'><button class='tab active' id='tab-source' role='tab' aria-controls='view-source' aria-selected='true' data-view='source'>Source diff</button><button class='tab' id='tab-architecture' role='tab' aria-controls='view-architecture' aria-selected='false' data-view='architecture'>Structure / HLD / LLD</button><button class='tab' id='tab-charts' role='tab' aria-controls='view-charts' aria-selected='false' data-view='charts'>Flowcharts</button><button class='tab' id='tab-flow' role='tab' aria-controls='view-flow' aria-selected='false' data-view='flow'>Landmarks</button><button class='tab' id='tab-context' role='tab' aria-controls='view-context' aria-selected='false' data-view='context'>Context</button><button class='tab' id='tab-summary' role='tab' aria-controls='view-summary' aria-selected='false' data-view='summary'>Summary</button></div><section id='view-flow' role='tabpanel' aria-labelledby='tab-flow' hidden><div class='view-intro'><p>Before & after <span>Source-order flow sketches</span></p><div class='legend'><span><i class='green'></i>Added</span><span><i class='red'></i>Removed</span><span><i></i>Unchanged</span></div></div>");
-    for (i, file) in review.files.iter().enumerate() {
-        let _ = write!(
-            out,
-            "<article class='file-panel' data-panel='{i}' {}><div class='file-heading'><code>{}</code><span><b class='plus'>+{}</b><b class='minus'>−{}</b></span></div>",
-            if i == 0 { "" } else { "hidden" },
-            esc(&file.path),
-            file.additions,
-            file.deletions
-        );
-        for note in &file.notes {
-            let _ = write!(out, "<div class='notice'>{}</div>", esc(note));
-        }
-        let _ = write!(
-            out,
-            "<div class='flow-columns'><div class='flow-column'><div class='column-label'><span class='revision-dot'></span>BASE<span>{} removed</span></div><div class='flow-track'>{}</div></div><div class='flow-column after'><div class='column-label'><span class='revision-dot head'></span>HEAD<span>{} added</span></div><div class='flow-track'>{}</div></div></div></article>",
-            file.removed.len(),
-            flow_html(&file.before, &file.removed, "removed"),
-            file.added.len(),
-            flow_html(&file.after, &file.added, "added")
-        );
+    out.push_str("<div class='tabs' role='tablist' aria-label='Review views'>");
+    if canonical.is_some() {
+        out.push_str("<button class='tab active' id='tab-overview' role='tab' aria-controls='view-overview' aria-selected='true' data-view='overview'>Architecture review</button>");
     }
-    if review.files.is_empty() {
-        out.push_str("<div class='empty'>No changed files between these revisions.</div>");
+    let _ = write!(
+        out,
+        "<button class='tab{}' id='tab-source' role='tab' aria-controls='view-source' aria-selected='{}' data-view='source'>Source diff</button>",
+        if canonical.is_none() { " active" } else { "" },
+        canonical.is_none()
+    );
+    out.push_str("<button class='tab' id='tab-architecture' role='tab' aria-controls='view-architecture' aria-selected='false' data-view='architecture'>Structure</button>");
+    if canonical.is_none() {
+        out.push_str("<button class='tab' id='tab-charts' role='tab' aria-controls='view-charts' aria-selected='false' data-view='charts'>Flowcharts</button><button class='tab' id='tab-flow' role='tab' aria-controls='view-flow' aria-selected='false' data-view='flow'>Landmarks</button>");
     }
-    out.push_str("<div class='analysis-note'><b>How to read this</b> Arrows connect landmarks in source order, not runtime paths. Branches, loops, exits and error propagation are highlighted from syntax. Validate behavior in the source diff; these sketches do not prove execution paths.</div></section><section id='view-architecture' role='tabpanel' aria-labelledby='tab-architecture' hidden>");
-    out.push_str(&architecture_html(review));
-    if let Some(design) = design {
-        if let (Some(start), Some(end)) = (
-            out.find("<nav class='design-level-nav'"),
-            out.find("<div class='architecture-revisions'>"),
-        ) {
-            out.replace_range(start..end, &design_levels_html(design));
+    out.push_str("<button class='tab' id='tab-context' role='tab' aria-controls='view-context' aria-selected='false' data-view='context'>Context</button><button class='tab' id='tab-summary' role='tab' aria-controls='view-summary' aria-selected='false' data-view='summary'>Summary</button></div>");
+    if let Some(story) = story {
+        crate::review_overview::render(&mut out, review, story);
+    } else {
+        landmarks(&mut out, review);
+    }
+
+    out.push_str("<section id='view-architecture' role='tabpanel' aria-labelledby='tab-architecture' hidden>");
+    if canonical.is_some() {
+        if let Some(summary) = comparison_summary(review) {
+            let _ = write!(out, "<div class='notice'>{}</div>", esc(&summary));
         }
     }
+    out.push_str(&architecture_html(review, show_cache, design));
     out.push_str("<div class='view-intro'><p>Architectural signals <span>Possible connections across changed files</span></p></div><div class='architecture-summary'><span class='architecture-icon'>◇</span><div><h2>A change can travel.</h2><p>These links match call names to definitions. They are candidates to investigate, not resolved dependencies. Additional scoped repositories, libraries and service contracts appear in the Context tab. Transitive effects are not automatically expanded.</p></div></div><div class='impact-list'>");
     if review.impacts.is_empty() {
         out.push_str("<div class='empty'>No cross-file call candidates found.<small>This does not rule out architectural effects.</small></div>");
@@ -714,7 +865,10 @@ fn html_impl(review: &Review, design: Option<&crate::csb_site::DesignReport>) ->
             imports(file)
         );
     }
-    out.push_str("</section><section id='view-source' role='tabpanel' aria-labelledby='tab-source'><div class='view-intro'><p>The source of truth <span>Unified Git diff</span></p><label class='diff-filter'><input type='checkbox' id='diff-changes-only'> Changes only</label></div><p id='source-unavailable' class='notice' hidden>This context file is outside the detailed changed-file diff. Inspect its indexed symbols in Architecture, or select a changed file.</p>");
+    let _ = write!(
+        out,
+        "</section><section id='view-source' role='tabpanel' aria-labelledby='tab-source'{hidden}><div class='view-intro'><p>The source of truth <span>Unified Git diff</span></p><label class='diff-filter'><input type='checkbox' id='diff-changes-only'> Changes only</label></div><p id='source-unavailable' class='notice' hidden>This context file is outside the detailed changed-file diff. Inspect its indexed symbols in Architecture, or select a changed file.</p>"
+    );
     for (i, file) in review.files.iter().enumerate() {
         let _ = write!(
             out,
@@ -727,33 +881,89 @@ fn html_impl(review: &Review, design: Option<&crate::csb_site::DesignReport>) ->
         for note in &file.notes {
             let _ = write!(out, "<div class='notice'>{}</div>", esc(note));
         }
+        if canonical.is_some() {
+            let _ = write!(
+                out,
+                "<textarea hidden id='patch-{i}'>{}</textarea><div class='patch-controls' id='patch-controls-{i}'></div><pre class='diff' id='patch-page-{i}'></pre></article>",
+                esc(&file.patch)
+            );
+            continue;
+        }
         out.push_str("<pre class='diff'>");
+        let mut positions = None;
         for line in file.patch.lines() {
-            let class = if line.starts_with("+++") || line.starts_with("---") {
-                "diff-header"
-            } else if line.starts_with('+') {
-                "diff-add"
-            } else if line.starts_with('-') {
-                "diff-remove"
-            } else if line.starts_with("@@") {
-                "diff-hunk"
-            } else {
-                ""
-            };
-            let _ = writeln!(out, "<span class='{class}'>{}</span>", esc(line));
+            if line.starts_with("@@ ") {
+                positions = hunk_lines(line);
+                let _ = writeln!(out, "<span class='diff-hunk'>{}</span>", esc(line));
+                continue;
+            }
+            let (class, before, after) =
+                match (positions.as_mut(), line.as_bytes().first().copied()) {
+                    (Some([_, after]), Some(b'+')) => {
+                        ("diff-add", None, Some(next_patch_line(after)))
+                    }
+                    (Some([before, _]), Some(b'-')) => {
+                        ("diff-remove", Some(next_patch_line(before)), None)
+                    }
+                    (Some([before, after]), Some(b' ')) => (
+                        "",
+                        Some(next_patch_line(before)),
+                        Some(next_patch_line(after)),
+                    ),
+                    (None, _) => ("diff-header", None, None),
+                    _ => ("", None, None),
+                };
+            let _ = write!(out, "<span class='{class}'");
+            if let Some(line) = before {
+                let _ = write!(out, " data-before-line='{line}'");
+            }
+            if let Some(line) = after {
+                let _ = write!(out, " data-after-line='{line}'");
+            }
+            let _ = writeln!(out, ">{}</span>", esc(line));
         }
         out.push_str("</pre></article>");
     }
     out.push_str("</section>");
     out.push_str(&context_html(review));
-    out.push_str(&flowcharts_html(review));
+    if canonical.is_none() {
+        out.push_str(&flowcharts_html(review));
+    }
     out.push_str(&observation_html(review));
-    out.push_str("<footer>FLOWDIFF <span>Local evidence. Human judgment.</span><span>v0.1.0</span></footer></main></div><textarea id='markdown' hidden>");
-    out.push_str(&esc(&review_markdown(review)));
-    out.push_str("</textarea><script>");
+    out.push_str("<footer>FLOWDIFF <span>Local evidence. Human judgment.</span><span>v0.1.0</span></footer></main></div>");
+    if export_allowed {
+        out.push_str("<textarea id='markdown' hidden>");
+        out.push_str(&esc(&primary_markdown(review, story, show_cache)));
+        out.push_str("</textarea>");
+    }
+    out.push_str("<script>");
+    if canonical.is_some() {
+        out.push_str(include_str!("review-carousel.js"));
+        out.push_str(include_str!("review-sequence.js"));
+        out.push_str(include_str!("review-detail.js"));
+    }
     out.push_str(include_str!("ui.js"));
     out.push_str("</script></body></html>");
     out
+}
+
+fn hunk_lines(header: &str) -> Option<[usize; 2]> {
+    let mut parts = header.split_ascii_whitespace().skip(1);
+    let start = |value: &str, sign: char| {
+        value
+            .strip_prefix(sign)?
+            .split(',')
+            .next()?
+            .parse::<usize>()
+            .ok()
+    };
+    Some([start(parts.next()?, '-')?, start(parts.next()?, '+')?])
+}
+
+fn next_patch_line(position: &mut usize) -> usize {
+    let current = *position;
+    *position = current.saturating_add(1);
+    current
 }
 
 fn observation_html(review: &Review) -> String {

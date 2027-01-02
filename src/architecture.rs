@@ -2,8 +2,8 @@ use crate::{
     Action, Grant, PathScope, PrincipalId, ScopeRecord,
     analysis::{FileReview, analyze},
     authorize,
-    git::{BatchBlob, git, resolve},
-    parser::{self, SourceSpan, SyntaxReference, SyntaxSymbol},
+    git::{BatchBlob, git},
+    parser::{self, SourceSpan, SyntaxObservation, SyntaxReference, SyntaxSymbol},
     snapshot::{ReadLimits, read_chunk},
 };
 use std::{
@@ -22,12 +22,13 @@ pub struct FileNode {
     pub(crate) imports: BTreeSet<String>,
     pub(crate) symbols: Vec<SyntaxSymbol>,
     pub(crate) references: Vec<SyntaxReference>,
+    pub(crate) observations: Vec<SyntaxObservation>,
     pub(crate) parser_error_nodes: usize,
     pub(crate) heuristic_fallback: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ReferenceResolution {
-    Resolved,
+    NameOnlyCandidate,
     Ambiguous,
     Unresolved,
 }
@@ -53,9 +54,57 @@ pub(crate) struct SymbolCorrespondence {
     pub kind: SymbolCorrespondenceKind,
 }
 
+/// Counts refer to one pinned tree, not the amount of cache work performed.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct SideCoverage {
+    pub files: crate::Coverage,
+    pub tree_entries: usize,
+    pub lexical_only: usize,
+    pub parse_recovered: usize,
+    pub parse_failed: usize,
+    pub unresolved_calls: usize,
+    pub edges_truncated: bool,
+    pub issues: BTreeMap<String, &'static str>,
+}
+
+impl Default for SideCoverage {
+    fn default() -> Self {
+        Self {
+            files: crate::Coverage {
+                enumeration_complete: true,
+                ..Default::default()
+            },
+            tree_entries: 0,
+            lexical_only: 0,
+            parse_recovered: 0,
+            parse_failed: 0,
+            unresolved_calls: 0,
+            edges_truncated: false,
+            issues: BTreeMap::new(),
+        }
+    }
+}
+
+impl SideCoverage {
+    pub fn complete(&self) -> bool {
+        let files = &self.files;
+        files.enumeration_complete
+            && files.failed == 0
+            && files.deferred == 0
+            && files.excluded == 0
+            && files.unsupported == 0
+            && self.parse_recovered == 0
+            && self.parse_failed == 0
+            && !self.edges_truncated
+    }
+}
+
 pub struct Architecture {
     pub before: Vec<FileNode>,
     pub after: Vec<FileNode>,
+    pub before_coverage: SideCoverage,
+    pub after_coverage: SideCoverage,
+    pub(crate) comparison: Option<(crate::ComparisonMode, crate::SnapshotId)>,
     pub edges: Vec<(String, String, String, &'static str)>,
     pub notes: Vec<String>,
     /// Volatile cache operations never change immutable analysis evidence.
@@ -71,11 +120,36 @@ pub struct Architecture {
     pub(crate) after_references: Vec<ReferenceEvidence>,
     pub(crate) symbol_correspondence: Vec<SymbolCorrespondence>,
 }
+impl Architecture {
+    pub(crate) fn complete(&self) -> bool {
+        self.enumeration_complete
+            && self.before_coverage.complete()
+            && self.after_coverage.complete()
+    }
+
+    pub(crate) fn node_status(
+        &self,
+        before: Option<&FileNode>,
+        after: Option<&FileNode>,
+    ) -> &'static str {
+        match (before, after) {
+            (Some(b), Some(a)) if b.oid != a.oid => "modified",
+            (Some(_), Some(_)) => "unchanged",
+            (None, Some(_)) if self.complete() => "added",
+            (Some(_), None) if self.complete() => "removed",
+            _ => "unknown",
+        }
+    }
+}
+
 impl Default for Architecture {
     fn default() -> Self {
         Self {
             before: Vec::new(),
             after: Vec::new(),
+            before_coverage: SideCoverage::default(),
+            after_coverage: SideCoverage::default(),
+            comparison: None,
             edges: Vec::new(),
             notes: Vec::new(),
             cache_diagnostics: Vec::new(),
@@ -92,7 +166,7 @@ impl Default for Architecture {
         }
     }
 }
-const VERSION: &str = "flowdiff-symbols-v3-tree-sitter-rust-0.24.2-quality";
+const VERSION: &str = "flowdiff-symbols-v4-bounded-rust";
 
 fn encode(node: &FileNode) -> Vec<u8> {
     let mut out = Vec::new();
@@ -120,6 +194,21 @@ fn encode(node: &FileNode) -> Vec<u8> {
             symbol.span.start_column.to_string(),
             symbol.span.end_line.to_string(),
             symbol.span.end_column.to_string(),
+            symbol.shape.clone(),
+            symbol.visibility.clone(),
+        ]);
+    }
+    for observation in &node.observations {
+        values.extend([
+            "observation".into(),
+            observation.kind.clone(),
+            observation.owner.clone(),
+            observation.value.clone(),
+            observation.target.clone(),
+            observation.span.start_line.to_string(),
+            observation.span.start_column.to_string(),
+            observation.span.end_line.to_string(),
+            observation.span.end_column.to_string(),
         ]);
     }
     for reference in &node.references {
@@ -177,16 +266,30 @@ fn decode(bytes: &[u8], oid: &str) -> Option<FileNode> {
         + imports_start;
     let mut symbols = Vec::new();
     let mut references = Vec::new();
+    let mut observations = Vec::new();
     let mut index = imports_end + 1;
     while index < values.len() {
         match values[index].as_str() {
             "symbol" => {
-                let fields = values.get(index + 1..index + 9)?;
+                let fields = values.get(index + 1..index + 11)?;
                 symbols.push(SyntaxSymbol {
                     stable_key: fields[0].clone(),
                     correspondence_key: fields[1].clone(),
                     kind: fields[2].clone(),
                     name: fields[3].clone(),
+                    span: decoded_span(&fields[4..8])?,
+                    shape: fields[8].clone(),
+                    visibility: fields[9].clone(),
+                });
+                index += 11;
+            }
+            "observation" => {
+                let fields = values.get(index + 1..index + 9)?;
+                observations.push(SyntaxObservation {
+                    kind: fields[0].clone(),
+                    owner: fields[1].clone(),
+                    value: fields[2].clone(),
+                    target: fields[3].clone(),
                     span: decoded_span(&fields[4..8])?,
                 });
                 index += 9;
@@ -209,6 +312,7 @@ fn decode(bytes: &[u8], oid: &str) -> Option<FileNode> {
         imports: values[imports_start..imports_end].iter().cloned().collect(),
         symbols,
         references,
+        observations,
         parser_error_nodes,
         heuristic_fallback,
         ..FileNode::default()
@@ -229,8 +333,9 @@ fn snapshot(
     commit: &str,
     cache: &Path,
     result: &mut Architecture,
-) -> Result<Vec<FileNode>, String> {
+) -> Result<(Vec<FileNode>, SideCoverage), String> {
     request.cancellation.checkpoint()?;
+    let mut side = SideCoverage::default();
     let bytes = git(
         request.repo,
         &["ls-tree", "-r", "-z", commit, "--"],
@@ -242,8 +347,10 @@ fn snapshot(
         .split(|byte| *byte == 0)
         .filter(|entry| !entry.is_empty())
         .collect::<Vec<_>>();
+    side.tree_entries = entries.len();
     if entries.len() > 2000 {
-        result.deferred += entries.len() - 2000;
+        side.files.enumeration_complete = false;
+        side.files.deferred += entries.len() - 2000;
         result.notes.push(format!(
             "{commit}: {} files exceed the 2,000-file reader limit and are deferred.",
             entries.len() - 2000
@@ -260,11 +367,11 @@ fn snapshot(
             result
                 .notes
                 .push("Non-UTF-8 architecture path omitted".into());
-            result.failed += 1;
+            side.files.failed += 1;
             continue;
         };
         if !request.paths.allows(path) || crate::sensitive_path(path) {
-            result.excluded += 1;
+            side.files.excluded += 1;
             continue;
         }
         if authorize(
@@ -276,7 +383,7 @@ fn snapshot(
         )
         .is_err()
         {
-            result.excluded += 1;
+            side.files.excluded += 1;
             continue;
         }
         let meta = std::str::from_utf8(&entry[..tab])
@@ -287,7 +394,8 @@ fn snapshot(
             result
                 .notes
                 .push(format!("{path}: symlink/submodule not indexed"));
-            result.unsupported += 1;
+            side.files.unsupported += 1;
+            side.issues.insert(path.into(), "non_regular_entry");
             continue;
         }
         let oid = meta[2];
@@ -299,7 +407,7 @@ fn snapshot(
             ext,
             "rs" | "py" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs"
         );
-        let mut node = FileNode {
+        let node = FileNode {
             path: path.into(),
             oid: oid.into(),
             ..FileNode::default()
@@ -311,44 +419,19 @@ fn snapshot(
                 "{VERSION}-{ext}-{}-{oid}.bin",
                 namespace("path", path)
             ));
-            let read = fs::symlink_metadata(&cached)
-                .ok()
-                .filter(|m| m.is_file() && !m.file_type().is_symlink())
-                .and_then(|_| {
-                    let mut bytes = vec![];
-                    fs::File::open(&cached)
-                        .ok()?
-                        .take(1024 * 1024 + 1)
-                        .read_to_end(&mut bytes)
-                        .ok()?;
-                    if bytes.len() > 1024 * 1024 {
-                        return None;
-                    }
-                    decode(&bytes, oid)
-                });
-            if let Some(mut hit) = read {
-                hit.path = path.into();
-                node = hit;
-                result.reused += 1;
+            if fs::symlink_metadata(&cached).is_ok_and(|m| m.file_type().is_symlink()) {
+                result
+                    .notes
+                    .push(format!("{path}: unsafe cache symlink rejected"));
+                side.files.failed += 1;
+                side.issues.insert(path.into(), "unsafe_cache");
             } else {
-                if fs::symlink_metadata(&cached)
-                    .is_ok_and(|metadata| metadata.file_type().is_symlink())
-                {
-                    result
-                        .notes
-                        .push(format!("{path}: unsafe cache symlink rejected"));
-                    result.failed += 1;
-                    nodes.push(node);
-                    continue;
-                }
-                if cached.exists() {
-                    fs::remove_file(&cached)
-                        .map_err(|error| format!("Cannot replace corrupt cache record: {error}"))?;
-                }
+                // A cache hit cannot stand in for a missing or inaccessible Git blob.
                 pending.push((nodes.len(), path.into(), oid.into(), cached));
             }
         } else {
-            result.unsupported += 1;
+            side.files.unsupported += 1;
+            side.issues.insert(path.into(), "unsupported_language");
         }
         nodes.push(node);
     }
@@ -364,14 +447,30 @@ fn snapshot(
             ReadLimits::default(),
             request.cancellation,
         )?;
-        for ((index, path, _, cached), blob) in chunk.iter().zip(blobs) {
+        for ((index, path, oid, cached), blob) in chunk.iter().zip(blobs) {
             match blob {
                 BatchBlob::Data(bytes) if bytes.contains(&0) => {
                     result.notes.push(format!("{path}: binary symbols omitted"));
-                    result.unsupported += 1;
+                    side.files.unsupported += 1;
+                    side.issues.insert(path.clone(), "binary");
                 }
                 BatchBlob::Data(bytes) => match String::from_utf8(bytes) {
                     Ok(text) => {
+                        side.files.indexed += 1;
+                        if !path.ends_with(".rs") {
+                            side.lexical_only += 1;
+                            side.issues.insert(path.clone(), "lexical_only");
+                        }
+                        if let Some(hit) = cached_node(cached, oid, path, &text) {
+                            nodes[*index] = hit;
+                            result.reused += 1;
+                            continue;
+                        }
+                        if cached.exists() {
+                            fs::remove_file(cached).map_err(|error| {
+                                format!("Cannot replace corrupt cache record: {error}")
+                            })?;
+                        }
                         if path.ends_with(".rs") {
                             match parser::parse_rust(path, &text, request.cancellation) {
                                 Ok(parsed) => {
@@ -381,6 +480,7 @@ fn snapshot(
                                     nodes[*index].imports = parsed.imports;
                                     nodes[*index].symbols = parsed.symbols;
                                     nodes[*index].references = parsed.references;
+                                    nodes[*index].observations = parsed.observations;
                                 }
                                 Err(_) => {
                                     // A cancelled parse is not reusable evidence.
@@ -397,7 +497,9 @@ fn snapshot(
                             nodes[*index].calls = flow.calls;
                         }
                         result.analyzed += 1;
-                        if persist_cache(cached, &encode(&nodes[*index])).is_err() {
+                        if !nodes[*index].heuristic_fallback
+                            && persist_cache(cached, &encode(&nodes[*index])).is_err()
+                        {
                             result.cache_diagnostics.push(
                                 "Could not persist resumable architecture cache; analysis evidence remains available".into()
                             );
@@ -407,20 +509,23 @@ fn snapshot(
                         result
                             .notes
                             .push(format!("{path}: non-UTF-8 symbols omitted"));
-                        result.unsupported += 1;
+                        side.files.unsupported += 1;
+                        side.issues.insert(path.clone(), "non_utf8_content");
                     }
                 },
                 BatchBlob::Missing => {
                     result
                         .notes
                         .push(format!("{path}: Git object is missing; indexing failed"));
-                    result.failed += 1;
+                    side.files.failed += 1;
+                    side.issues.insert(path.clone(), "missing_blob");
                 }
                 BatchBlob::Oversized(size) => {
                     result.notes.push(format!(
                         "{path}: {size}-byte blob exceeds the 512 KiB reader limit; deferred"
                     ));
-                    result.deferred += 1;
+                    side.files.deferred += 1;
+                    side.issues.insert(path.clone(), "blob_limit");
                 }
             }
         }
@@ -429,19 +534,81 @@ fn snapshot(
     // them during cache lookup would reorder notes in partially warm snapshots.
     for node in &nodes {
         if node.parser_error_nodes > 0 {
+            side.parse_recovered += 1;
+            side.issues.insert(node.path.clone(), "syntax_recovery");
             result.notes.push(format!(
                 "{}: Rust parser recovered from {} syntax error nodes",
                 node.path, node.parser_error_nodes
             ));
         }
         if node.heuristic_fallback {
+            side.parse_failed += 1;
+            side.issues
+                .insert(node.path.clone(), "parser_failed_or_timed_out");
             result.notes.push(format!(
                 "{}: Rust parser unavailable; heuristic fallback used",
                 node.path
             ));
         }
     }
-    Ok(nodes)
+    result.excluded += side.files.excluded;
+    result.unsupported += side.files.unsupported;
+    result.deferred += side.files.deferred;
+    result.failed += side.files.failed;
+    result.enumeration_complete &= side.files.enumeration_complete;
+    Ok((nodes, side))
+}
+
+fn cached_node(cache: &Path, oid: &str, path: &str, source: &str) -> Option<FileNode> {
+    if !fs::symlink_metadata(cache).ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(cache)
+        .ok()?
+        .take(1024 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > 1024 * 1024 {
+        return None;
+    }
+    let mut node = decode(&bytes, oid)?;
+    if node.heuristic_fallback {
+        return None;
+    }
+    node.path = path.into();
+    if node.symbols.is_empty() && node.references.is_empty() && node.observations.is_empty() {
+        return Some(node);
+    }
+    let lines = source.split('\n').collect::<Vec<_>>();
+    let valid = |span: &SourceSpan| {
+        let position = |line: usize, column: usize| {
+            line > 0
+                && column > 0
+                && lines
+                    .get(line - 1)
+                    .is_some_and(|s| s.is_char_boundary(column - 1))
+        };
+        position(span.start_line, span.start_column)
+            && position(span.end_line, span.end_column)
+            && (span.start_line, span.start_column) < (span.end_line, span.end_column)
+    };
+    if node.symbols.iter().any(|s| {
+        !valid(&s.span)
+            || !s
+                .correspondence_key
+                .strip_prefix(path)
+                .is_some_and(|rest| rest.starts_with(':'))
+            || (s.legacy_definition() && !node.definitions.contains(&s.name))
+    }) || node
+        .references
+        .iter()
+        .any(|r| !valid(&r.span) || !node.calls.contains(&r.name))
+        || node.observations.iter().any(|o| !valid(&o.span))
+    {
+        return None;
+    }
+    Some(node)
 }
 
 fn persist_cache(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -519,7 +686,7 @@ fn reference_evidence(nodes: &[FileNode]) -> Vec<ReferenceEvidence> {
                     .push(format!("{}:heuristic:{name}", node.path));
             }
         } else {
-            for symbol in &node.symbols {
+            for symbol in node.symbols.iter().filter(|s| s.legacy_definition()) {
                 definitions
                     .entry(&symbol.name)
                     .or_default()
@@ -539,7 +706,16 @@ fn reference_evidence(nodes: &[FileNode]) -> Vec<ReferenceEvidence> {
                 ));
             }
         } else {
+            let explicit = node
+                .observations
+                .iter()
+                .filter(|o| o.kind == "local_call")
+                .map(|o| &o.span)
+                .collect::<BTreeSet<_>>();
             for reference in &node.references {
+                if explicit.contains(&reference.span) {
+                    continue;
+                }
                 evidence.push(resolved_reference(
                     &node.path,
                     &reference.name,
@@ -561,7 +737,7 @@ fn resolved_reference(
     let candidates = candidates.cloned().unwrap_or_default();
     let resolution = match candidates.len() {
         0 => ReferenceResolution::Unresolved,
-        1 => ReferenceResolution::Resolved,
+        1 => ReferenceResolution::NameOnlyCandidate,
         _ => ReferenceResolution::Ambiguous,
     };
     ReferenceEvidence {
@@ -648,26 +824,35 @@ fn compare_edges(result: &mut Architecture) {
     result.symbol_correspondence = symbol_correspondence(&result.before, &result.after);
     let (before, old_limited) = links(&result.before);
     let (after, new_limited) = links(&result.after);
+    result.before_coverage.edges_truncated = old_limited;
+    result.after_coverage.edges_truncated = new_limited;
+    let explicit_abstentions = |nodes: &[FileNode]| {
+        nodes
+            .iter()
+            .flat_map(|node| &node.observations)
+            .filter(|obs| obs.kind == "local_call" && obs.target.is_empty())
+            .count()
+    };
+    result.before_coverage.unresolved_calls =
+        result.before_references.len() + explicit_abstentions(&result.before);
+    result.after_coverage.unresolved_calls =
+        result.after_references.len() + explicit_abstentions(&result.after);
     if old_limited || new_limited {
         result.notes.push(
             "Connections capped at 3,000 per revision; edge comparison may be incomplete.".into(),
         );
     }
+    let complete = result.complete();
     result.edges = before
         .union(&after)
-        .map(|(from, to, name)| {
-            (
-                from.clone(),
-                to.clone(),
-                name.clone(),
-                if !before.contains(&(from.clone(), to.clone(), name.clone())) {
-                    "added"
-                } else if !after.contains(&(from.clone(), to.clone(), name.clone())) {
-                    "removed"
-                } else {
-                    "retained"
-                },
-            )
+        .map(|edge| {
+            let status = match (before.contains(edge), after.contains(edge)) {
+                (true, true) => "retained",
+                _ if !complete => "unknown",
+                (true, false) => "removed",
+                _ => "added",
+            };
+            (edge.0.clone(), edge.1.clone(), edge.2.clone(), status)
         })
         .collect();
 }
@@ -685,8 +870,8 @@ pub struct BuildRequest<'a> {
 }
 
 pub fn build(request: &BuildRequest<'_>) -> Result<Architecture, String> {
-    let base = resolve(request.repo, request.base)?;
-    let head = resolve(request.repo, request.head)?;
+    let base = request.base;
+    let head = request.head;
     if fs::symlink_metadata(request.cache).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err("Architecture cache directory must not be a symlink".into());
     }
@@ -701,11 +886,11 @@ pub fn build(request: &BuildRequest<'_>) -> Result<Architecture, String> {
     fs::create_dir_all(&namespace)
         .map_err(|e| format!("Cannot create architecture cache namespace: {e}"))?;
     let mut result = Architecture::default();
-    result.before = snapshot(request, &base, &namespace, &mut result)?;
-    result.after = if base == head {
-        result.before.clone()
+    (result.before, result.before_coverage) = snapshot(request, base, &namespace, &mut result)?;
+    (result.after, result.after_coverage) = if base == head {
+        (result.before.clone(), result.before_coverage.clone())
     } else {
-        snapshot(request, &head, &namespace, &mut result)?
+        snapshot(request, head, &namespace, &mut result)?
     };
     compare_edges(&mut result);
     Ok(result)
@@ -965,6 +1150,7 @@ mod tests {
             imports: parsed.imports,
             symbols: parsed.symbols,
             references: parsed.references,
+            observations: parsed.observations,
             parser_error_nodes: parsed.error_nodes,
             heuristic_fallback: false,
         };
@@ -973,6 +1159,10 @@ mod tests {
         assert_eq!(decoded.symbols, first.symbols);
         assert_eq!(decoded.references, first.references);
 
+        let singleton = reference_evidence(std::slice::from_ref(&first));
+        assert!(singleton.iter().any(
+            |r| r.name == "duplicate" && r.resolution == ReferenceResolution::NameOnlyCandidate
+        ));
         let evidence = reference_evidence(&[first, make_node("b.rs", parsed_b)]);
         assert!(evidence.iter().any(|reference| {
             reference.name == "duplicate"
@@ -984,6 +1174,31 @@ mod tests {
                 && reference.resolution == ReferenceResolution::Unresolved
                 && reference.candidates.is_empty()
         }));
+    }
+
+    #[test]
+    fn truncated_tree_cannot_establish_lost_call_candidates() {
+        let caller = FileNode {
+            path: "caller.rs".into(),
+            calls: BTreeSet::from(["work".into()]),
+            ..FileNode::default()
+        };
+        let target = FileNode {
+            path: "target.rs".into(),
+            definitions: BTreeSet::from(["work".into()]),
+            ..FileNode::default()
+        };
+        let mut graph = Architecture {
+            before: vec![caller.clone(), target],
+            after: vec![caller],
+            ..Architecture::default()
+        };
+        graph.after_coverage.files.enumeration_complete = false;
+        compare_edges(&mut graph);
+        assert_eq!(graph.edges[0].3, "unknown");
+        graph.after_coverage.files.enumeration_complete = true;
+        compare_edges(&mut graph);
+        assert_eq!(graph.edges[0].3, "removed");
     }
 
     #[test]
@@ -999,6 +1214,7 @@ mod tests {
                 imports: parsed.imports,
                 symbols: parsed.symbols,
                 references: parsed.references,
+                observations: parsed.observations,
                 parser_error_nodes: parsed.error_nodes,
                 heuristic_fallback: false,
             }

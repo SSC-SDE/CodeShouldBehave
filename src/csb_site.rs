@@ -4,15 +4,15 @@
 
 use crate::analysis::{FileReview, Review};
 use crate::core::{AnalysisResult, Coverage};
-use serde_json::{Map, Value, json};
-use sha2::{Digest, Sha256};
+use crate::review_overview::Story;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::fs;
+use std::path::Path;
 
-pub const SITE_SCHEMA: &str = "csb-local-review-v1";
-pub const MANIFEST_SCHEMA: &str = "csb-local-manifest-v1";
+mod manifest;
+pub(crate) use manifest::Inventory;
+pub use manifest::{ManifestEntry, SiteManifest, verify};
 
 #[derive(Clone, Debug)]
 pub struct DesignArtifacts {
@@ -44,227 +44,99 @@ pub struct DesignRow {
     pub detail: String,
 }
 
-#[derive(Clone, Debug)]
-pub struct ManifestEntry {
-    pub path: String,
-    pub sha256: String,
-    pub bytes: usize,
-}
-
-#[derive(Clone, Debug)]
-pub struct SiteManifest {
-    pub content_sha256: String,
-    pub files: Vec<ManifestEntry>,
-    pub incomplete: bool,
-}
+pub const SITE_SCHEMA: &str = "csb-local-review-v1";
+pub const MANIFEST_SCHEMA: &str = "csb-local-manifest-v1";
 
 pub fn sha256(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    crate::findings::digest(bytes)
+}
+
+pub fn check_output(directory: &Path) -> Result<(), String> {
+    if directory.is_symlink() {
+        return Err("Refusing a linked output directory".into());
+    }
+    if directory.exists()
+        && (!directory.is_dir()
+            || fs::read_dir(directory)
+                .map_err(|error| format!("Cannot inspect output: {error}"))?
+                .next()
+                .is_some())
+    {
+        return Err(format!(
+            "{} already exists and is not empty. Choose a new --out-dir.",
+            directory.display()
+        ));
+    }
+    Ok(())
 }
 
 pub fn emit(
     directory: &Path,
     result: &AnalysisResult,
-    design: Option<&DesignArtifacts>,
-) -> Result<SiteManifest, String> {
-    if directory.exists() {
-        if !directory.is_dir() {
-            return Err(format!(
-                "{} exists and is not a directory. Choose a new --out-dir.",
-                directory.display()
-            ));
-        }
-        let empty = fs::read_dir(directory)
-            .map_err(|error| format!("Cannot read {}: {error}", directory.display()))?
-            .next()
-            .is_none();
-        if !empty {
-            return Err(format!(
-                "{} already exists and is not empty. Choose a new --out-dir; existing output is never overwritten.",
-                directory.display()
-            ));
-        }
-    }
-    fs::create_dir_all(directory.join("sources"))
-        .map_err(|error| format!("Cannot create {}: {error}", directory.display()))?;
-
-    let review = &result.review;
-    let source_paths = source_paths(review);
-    let index_html = match design {
-        Some(design) => crate::render_html_with_design(review, &design.report),
-        None => crate::render_html(review),
-    };
-    let mut files: Vec<(PathBuf, Vec<u8>)> = vec![
-        (PathBuf::from("index.html"), index_html.into_bytes()),
-        (
-            PathBuf::from("review.md"),
-            crate::render_markdown(review).into_bytes(),
-        ),
-        (
-            PathBuf::from("summary.md"),
-            summary_markdown(result).into_bytes(),
-        ),
-        (
-            PathBuf::from("review.json"),
-            encode(&review_json(result, &source_paths))?,
-        ),
-    ];
-    for (file, name) in review.files.iter().zip(&source_paths) {
-        files.push((
-            PathBuf::from("sources").join(name),
-            encode(&source_json(file))?,
-        ));
-    }
-    if let Some(design) = design {
-        files.push((
-            PathBuf::from("design.md"),
-            design.markdown.clone().into_bytes(),
-        ));
-        files.push((PathBuf::from("artifact.json"), encode(&design.json)?));
-    }
-
-    let index = index_json(result, design.is_some());
-    let index_bytes = encode(&index)?;
-    let content_sha256 = sha256(&index_bytes);
-    files.push((PathBuf::from("index.json"), index_bytes));
-
-    let mut entries = files
-        .iter()
-        .map(|(path, bytes)| ManifestEntry {
-            path: path.to_string_lossy().replace('\\', "/"),
-            sha256: sha256(bytes),
-            bytes: bytes.len(),
-        })
-        .collect::<Vec<_>>();
-    entries.sort_by(|left, right| left.path.cmp(&right.path));
-
-    for (path, bytes) in &files {
-        let target = directory.join(path);
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|error| format!("Cannot create {}: {error}", parent.display()))?;
-        }
-        let mut handle = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&target)
-            .map_err(|error| format!("Cannot create {}: {error}", target.display()))?;
-        handle
-            .write_all(bytes)
-            .map_err(|error| format!("Cannot write {}: {error}", target.display()))?;
-    }
-
-    let manifest = json!({
-        "schema": MANIFEST_SCHEMA,
-        "generated_by": {"name": "csb", "version": env!("CARGO_PKG_VERSION")},
-        "content_sha256": content_sha256,
-        "baseline": result.baseline.as_str(),
-        "selected_baseline": result.selected_baseline.as_str(),
-        "proposal": result.proposal.as_str(),
-        "incomplete": incomplete(result),
-        "files": entries.iter().map(|entry| json!({
-            "path": entry.path,
-            "sha256": entry.sha256,
-            "bytes": entry.bytes,
-        })).collect::<Vec<_>>(),
-    });
-    let manifest_path = directory.join("manifest.json");
-    let mut handle = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&manifest_path)
-        .map_err(|error| format!("Cannot create {}: {error}", manifest_path.display()))?;
-    handle
-        .write_all(&encode(&manifest)?)
-        .map_err(|error| format!("Cannot write {}: {error}", manifest_path.display()))?;
-
-    Ok(SiteManifest {
-        content_sha256,
-        files: entries,
-        incomplete: incomplete(result),
-    })
+    grants: &[crate::Grant],
+) -> Result<(SiteManifest, String), String> {
+    emit_with_design(directory, result, grants, None)
 }
 
-pub fn verify(directory: &Path) -> Result<SiteManifest, String> {
-    let manifest_path = directory.join("manifest.json");
-    let manifest: Value = serde_json::from_slice(
-        &fs::read(&manifest_path)
-            .map_err(|error| format!("Cannot read {}: {error}", manifest_path.display()))?,
-    )
-    .map_err(|_| "manifest.json is not valid JSON".to_string())?;
-    let object = manifest
-        .as_object()
-        .ok_or("manifest.json must be a JSON object")?;
-    if object.get("schema").and_then(Value::as_str) != Some(MANIFEST_SCHEMA) {
-        return Err(format!("manifest.json schema must be {MANIFEST_SCHEMA}"));
+pub fn emit_with_design(
+    directory: &Path,
+    result: &AnalysisResult,
+    grants: &[crate::Grant],
+    design: Option<&DesignArtifacts>,
+) -> Result<(SiteManifest, String), String> {
+    result
+        .authorize(crate::Action::Export, grants, None)
+        .map_err(|error| format!("export refused: {error}"))?;
+    // The local site contains full source. It is never a delivery path for
+    // hosted or credential-scoped artifacts, even with a matching review ID.
+    if result.scope().primary_repository.provider() != "local-git" {
+        return Err("Local site export requires a local comparison".into());
     }
-    let content_sha256 = object
-        .get("content_sha256")
-        .and_then(Value::as_str)
-        .ok_or("manifest.json is missing content_sha256")?
-        .to_string();
-    let incomplete = object
-        .get("incomplete")
-        .and_then(Value::as_bool)
-        .ok_or("manifest.json is missing incomplete")?;
-    let entries = object
-        .get("files")
-        .and_then(Value::as_array)
-        .ok_or("manifest.json is missing files")?;
-    let index_bytes = fs::read(directory.join("index.json"))
-        .map_err(|error| format!("Missing index.json: {error}"))?;
-    if sha256(&index_bytes) != content_sha256 {
-        return Err("index.json does not match manifest content_sha256".into());
-    }
-    let index: Value =
-        serde_json::from_slice(&index_bytes).map_err(|_| "index.json is not valid JSON")?;
-    if index.get("schema").and_then(Value::as_str) != Some(SITE_SCHEMA) {
-        return Err(format!("index.json schema must be {SITE_SCHEMA}"));
-    }
-    let mut checked = Vec::with_capacity(entries.len());
-    for entry in entries {
-        let entry = entry
-            .as_object()
-            .ok_or("manifest file entry must be an object")?;
-        let path = entry
-            .get("path")
-            .and_then(Value::as_str)
-            .ok_or("manifest file entry is missing path")?;
-        let expected = entry
-            .get("sha256")
-            .and_then(Value::as_str)
-            .ok_or("manifest file entry is missing sha256")?;
-        let size = entry
-            .get("bytes")
-            .and_then(Value::as_u64)
-            .ok_or("manifest file entry is missing bytes")? as usize;
-        if path.starts_with('/') || path.split('/').any(|part| part == ".." || part == ".git") {
-            return Err(format!("Unsafe manifest path: {path}"));
+    for file in &result.review.files {
+        for action in [crate::Action::Source, crate::Action::Export] {
+            result.authorize(action, grants, Some(&file.path))?;
         }
-        let bytes = fs::read(directory.join(path))
-            .map_err(|error| format!("Missing artifact {path}: {error}"))?;
-        if bytes.len() != size {
-            return Err(format!("Size mismatch for {path}"));
-        }
-        let actual = sha256(&bytes);
-        if actual != expected {
-            return Err(format!("Content hash mismatch for {path}"));
-        }
-        checked.push(ManifestEntry {
-            path: path.to_string(),
-            sha256: actual,
-            bytes: size,
-        });
     }
-    checked.sort_by(|left, right| left.path.cmp(&right.path));
-    Ok(SiteManifest {
-        content_sha256,
-        files: checked,
-        incomplete,
-    })
+    if !result.canonical.matches(result) {
+        return Err("Canonical input does not match the local comparison".into());
+    }
+    check_output(directory)?;
+    fs::create_dir_all(directory)
+        .and_then(|()| fs::create_dir(directory.join("sources")))
+        .map_err(|error| format!("Cannot create review directory: {error}"))?;
+    let review = &result.review;
+    let story = Story::new(review, &result.canonical);
+    let summary = restricted_summary(result, &story);
+    let mut writer = manifest::Writer::new(directory);
+    writer.add(
+        "index.html",
+        crate::report::html_document(review, Some(&story), true, false, design.map(|d| &d.report))
+            .as_bytes(),
+    )?;
+    writer.add(
+        "review.md",
+        crate::report::markdown_document(review, Some(&story), false).as_bytes(),
+    )?;
+    writer.add("summary.md", summary.as_bytes())?;
+    writer.add(
+        "canonical.json",
+        &serde_json::to_vec(&result.canonical).map_err(|_| "Cannot encode canonical findings")?,
+    )?;
+    let paths = source_paths(review.files.iter().map(|file| file.path.as_str()));
+    writer.add("review.json", &encode(&review_json(result, &paths))?)?;
+    for (file, name) in review.files.iter().zip(paths) {
+        writer.add(&format!("sources/{name}"), &encode(&source_json(file))?)?;
+    }
+    let mut index = index_json(result, &story.digest);
+    if let Some(design) = design {
+        writer.add("design.md", design.markdown.as_bytes())?;
+        writer.add("artifact.json", &encode(&design.json)?)?;
+        index["routes"]["design"] = json!("design.md");
+        index["routes"]["artifact"] = json!("artifact.json");
+    }
+    let index = encode(&index)?;
+    writer.add("index.json", &index)?;
+    Ok((writer.finish(result, sha256(&index))?, summary))
 }
 
 pub fn incomplete(result: &AnalysisResult) -> bool {
@@ -283,10 +155,13 @@ pub fn verdict(result: &AnalysisResult) -> (&'static str, &'static str) {
     } else if review.flow_edits() == 0 && review.impacts.is_empty() {
         (
             "no_change_detected",
-            "No behavior change detected within scope",
+            "No edited flow landmarks or impact candidates detected",
         )
     } else {
-        ("change_detected", "Behavior change · Review required")
+        (
+            "change_detected",
+            "Written flow or impact candidates changed · Review required",
+        )
     }
 }
 
@@ -310,169 +185,41 @@ pub fn coverage_line(result: &AnalysisResult) -> String {
 }
 
 pub fn summary_markdown(result: &AnalysisResult) -> String {
-    let review = &result.review;
-    let (_, label) = verdict(result);
-    let mut out = String::from("## CodeShouldBehave Review\n\n");
-    out.push_str(&format!("**{label}**\n\n"));
-    out.push_str(&format!(
-        "**Baseline:** `{}` → **Proposal:** `{}` (exact)\n\n",
-        result.selected_baseline.as_str(),
-        result.proposal.as_str()
-    ));
-    out.push_str(&format!(
-        "**Coverage:** {} · **Flow landmarks edited:** {} · **Cross-file candidates:** {}\n\n",
-        coverage_line(result).trim_start_matches("csb: "),
-        review.flow_edits(),
-        review.impacts.len()
-    ));
+    restricted_summary(result, &Story::new(&result.review, &result.canonical))
+}
 
-    out.push_str("### Changed files\n\n");
-    if review.files.is_empty() {
-        out.push_str("No changed files between these revisions.\n\n");
+fn restricted_summary(result: &AnalysisResult, story: &Story<'_>) -> String {
+    // A CI comment may be more visible than the source-rich local site.
+    let limit = if incomplete(result) {
+        "Coverage is incomplete; treat missing evidence as unknown."
     } else {
-        out.push_str("| File | Change | + | − |\n|---|---|---:|---:|\n");
-        for file in review.files.iter().take(50) {
-            out.push_str(&format!(
-                "| {} | {} | {} | {} |\n",
-                cell(&file.path),
-                cell(&file.status),
-                file.additions,
-                file.deletions
-            ));
-        }
-        if review.files.len() > 50 {
-            out.push_str(&format!("\n…and {} more files.\n", review.files.len() - 50));
-        }
-        out.push('\n');
-    }
-
-    let changed = review
-        .files
-        .iter()
-        .filter(|file| !file.added.is_empty() || !file.removed.is_empty())
-        .collect::<Vec<_>>();
-    if !changed.is_empty() {
-        out.push_str("### Behavioral changes\n\n");
-        let mut budget = 20;
-        for file in changed {
-            if budget == 0 {
-                out.push_str("- …more files changed their flow; open the full review.\n");
-                break;
-            }
-            out.push_str(&format!(
-                "- `{}`: {} added · {} removed landmark(s)\n",
-                inline(&file.path),
-                file.added.len(),
-                file.removed.len()
-            ));
-            budget -= 1;
-            for index in file.removed.iter().take(3) {
-                if let Some(node) = file.before.nodes.get(*index) {
-                    out.push_str(&format!(
-                        "  - removed L{}: {}\n",
-                        node.line,
-                        inline(&node.label)
-                    ));
-                }
-            }
-            for index in file.added.iter().take(3) {
-                if let Some(node) = file.after.nodes.get(*index) {
-                    out.push_str(&format!(
-                        "  - added L{}: {}\n",
-                        node.line,
-                        inline(&node.label)
-                    ));
-                }
-            }
-        }
-        out.push('\n');
-    }
-
-    let added_edges = review
-        .architecture
-        .edges
-        .iter()
-        .filter(|(_, _, _, status)| *status == "added")
-        .collect::<Vec<_>>();
-    if !added_edges.is_empty() {
-        out.push_str("### New cross-file candidates\n\n");
-        for (from, to, name, _) in added_edges.iter().take(10) {
-            out.push_str(&format!(
-                "- `{}` → `{}` via `{}` (name match, unverified)\n",
-                inline(from),
-                inline(to),
-                inline(name)
-            ));
-        }
-        if added_edges.len() > 10 {
-            out.push_str(&format!(
-                "- …and {} more; inspect the architecture map.\n",
-                added_edges.len() - 10
-            ));
-        }
-        out.push('\n');
-    }
-
-    if !review.warnings.is_empty() || !review.architecture.notes.is_empty() {
-        out.push_str("### Warnings\n\n");
-        for warning in review
-            .warnings
-            .iter()
-            .chain(&review.architecture.notes)
-            .take(20)
-        {
-            out.push_str(&format!("- {}\n", inline(warning)));
-        }
-        out.push('\n');
-    }
-
-    let notes = review
-        .files
-        .iter()
-        .flat_map(|file| file.notes.iter().map(move |note| (&file.path, note)))
-        .collect::<Vec<_>>();
-    if !notes.is_empty() {
-        out.push_str("### Coverage gaps\n\n");
-        for (path, note) in notes.iter().take(20) {
-            out.push_str(&format!("- `{}`: {}\n", inline(path), inline(note)));
-        }
-        if notes.len() > 20 {
-            out.push_str(&format!("- …and {} more.\n", notes.len() - 20));
-        }
-        out.push('\n');
-    }
-
-    out.push_str(&format!(
-        "_Static, heuristic review. No reviewed code was executed. {}_\n",
-        if incomplete(result) {
-            "Coverage is incomplete; treat missing evidence as unknown."
-        } else {
-            "Coverage is complete within the selected scope."
-        }
-    ));
-    out
+        "Static observations only; inspect the report for coverage limits."
+    };
+    format!(
+        "## CodeShouldBehave Review\n\n{}\n\n**Baseline:** `{}` → **Proposal:** `{}` ({})\n\n\
+         Selected baseline: `{}`\n\n**Coverage:** {} · {}\n\n_{limit}_\n",
+        story.check_summary(),
+        result.baseline.as_str(),
+        result.proposal.as_str(),
+        result.comparison.as_str(),
+        result.selected_baseline.as_str(),
+        coverage_line(result).trim_start_matches("csb: "),
+        result.canonical.outcome()
+    )
 }
 
 fn incomplete_for_files(review: &Review) -> bool {
     review.files.iter().any(|file| !file.notes.is_empty())
 }
 
-fn index_json(result: &AnalysisResult, design: bool) -> Value {
+fn index_json(result: &AnalysisResult, digest: &str) -> Value {
     let review = &result.review;
     let (kind, label) = verdict(result);
-    let mut routes = Map::new();
-    routes.insert("report".into(), json!("index.html"));
-    routes.insert("markdown".into(), json!("review.md"));
-    routes.insert("summary".into(), json!("summary.md"));
-    routes.insert("review".into(), json!("review.json"));
-    routes.insert("manifest".into(), json!("manifest.json"));
-    if design {
-        routes.insert("design".into(), json!("design.md"));
-        routes.insert("artifact".into(), json!("artifact.json"));
-    }
     json!({
         "schema": SITE_SCHEMA,
         "generated_by": {"name": "csb", "version": env!("CARGO_PKG_VERSION")},
+        "canonical_sha256": digest,
+        "comparison_mode": result.comparison.as_str(),
         "title": review.title,
         "analysis_review_id": result.review_id.as_str(),
         "baseline": result.baseline.as_str(),
@@ -494,7 +241,8 @@ fn index_json(result: &AnalysisResult, design: bool) -> Value {
             "additions": file.additions,
             "deletions": file.deletions,
         })).collect::<Vec<_>>(),
-        "routes": routes,
+        "routes": {"report":"index.html", "markdown":"review.md", "summary":"summary.md",
+                   "review":"review.json", "manifest":"manifest.json", "canonical":"canonical.json"},
     })
 }
 
@@ -590,13 +338,11 @@ fn coverage_json(coverage: &Coverage) -> Value {
     })
 }
 
-fn source_paths(review: &Review) -> Vec<String> {
+fn source_paths<'a>(paths: impl Iterator<Item = &'a str>) -> Vec<String> {
     let mut seen: BTreeMap<String, usize> = BTreeMap::new();
-    review
-        .files
-        .iter()
-        .map(|file| {
-            let mut digest = sha256(file.path.as_bytes());
+    paths
+        .map(|path| {
+            let mut digest = sha256(path.as_bytes());
             if let Some(count) = seen.get_mut(&digest) {
                 *count += 1;
                 digest.push_str(&format!("-{count}"));
@@ -610,30 +356,4 @@ fn source_paths(review: &Review) -> Vec<String> {
 
 fn encode(value: &Value) -> Result<Vec<u8>, String> {
     serde_json::to_vec(value).map_err(|_| "Cannot encode review value".into())
-}
-
-fn cell(value: &str) -> String {
-    let value = clean(value);
-    if value.contains('`') {
-        value.replace('|', "\\|")
-    } else {
-        format!("`{}`", value.replace('|', "\\|"))
-    }
-}
-
-fn inline(value: &str) -> String {
-    clean(value).replace('`', "'")
-}
-
-fn clean(value: &str) -> String {
-    value
-        .chars()
-        .map(|character| {
-            if character.is_control() {
-                ' '
-            } else {
-                character
-            }
-        })
-        .collect()
 }

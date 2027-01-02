@@ -310,16 +310,163 @@ fn review_emits_index_manifest_sources_and_summary() {
     assert_eq!(sources.len(), 1);
     let summary = fs::read_to_string(out.join("summary.md")).unwrap();
     assert!(summary.contains("## CodeShouldBehave Review"));
-    assert!(summary.contains("### Behavioral changes"));
-    assert!(summary.contains("multiply"));
+    assert!(
+        summary.contains("Build time:")
+            && summary.contains("Runtime:")
+            && summary.contains("Review:")
+    );
+    assert!(!summary.contains("multiply") && !summary.contains("src/lib.rs"));
+    let html = fs::read_to_string(out.join("index.html")).unwrap();
+    let md = fs::read_to_string(out.join("review.md")).unwrap();
+    assert!(html.contains("view-overview") && html.contains("multiply"));
+    assert!(md.contains("multiply"));
     let index: serde_json::Value =
         serde_json::from_slice(&fs::read(out.join("index.json")).unwrap()).unwrap();
     assert_eq!(index["schema"], "csb-local-review-v1");
+    assert_eq!(index["routes"]["canonical"], "canonical.json");
+    let digest = index["canonical_sha256"].as_str().unwrap();
+    assert!(html.contains(digest) && md.contains(digest));
+    let canonical: serde_json::Value =
+        serde_json::from_slice(&fs::read(out.join("canonical.json")).unwrap()).unwrap();
+    assert_eq!(canonical["version"], "csb-findings-v1");
+    assert_eq!(canonical["input_id"], index["analysis_review_id"]);
+    assert_eq!(canonical["comparison_mode"], "exact");
+    assert_eq!(canonical["effective_baseline"], base);
+    assert_eq!(canonical["proposal"], head);
     assert_eq!(index["verdict"]["kind"], "change_detected");
     let manifest: serde_json::Value =
         serde_json::from_slice(&fs::read(out.join("manifest.json")).unwrap()).unwrap();
     assert_eq!(manifest["schema"], "csb-local-manifest-v1");
     assert!(!manifest["content_sha256"].as_str().unwrap().is_empty());
+}
+
+#[test]
+fn merge_base_pins_and_restricted_summary_match_the_engine() {
+    let repo = Repo::new();
+    let ancestor = repo.git(&["rev-parse", "HEAD"]);
+    let selected = repo.git(&["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "other"]);
+    repo.write("src/lib.rs", "pub fn private_sentinel() -> bool { true }\n");
+    let head = repo.commit("proposal");
+    let scratch = Scratch::new();
+    let out = scratch.join("review");
+    let result = csb(&[
+        "review",
+        "--repo",
+        repo.path().to_str().unwrap(),
+        "--baseline",
+        &selected,
+        "--proposal",
+        &head,
+        "--merge-base",
+        "--out-dir",
+        out.to_str().unwrap(),
+        "--summary",
+        "markdown",
+        "--cache-dir",
+        scratch.join("cache").to_str().unwrap(),
+    ]);
+    assert_eq!(result.status.code(), Some(0), "{}", stderr(&result));
+    let summary = stdout(&result);
+    assert_eq!(summary, fs::read_to_string(out.join("summary.md")).unwrap());
+    assert!(
+        summary.contains("(merge-base)")
+            && summary.contains(&ancestor)
+            && summary.contains(&selected)
+    );
+    assert!(!summary.contains("private_sentinel") && !summary.contains("src/lib.rs"));
+    let canonical: serde_json::Value =
+        serde_json::from_slice(&fs::read(out.join("canonical.json")).unwrap()).unwrap();
+    assert_eq!(canonical["selected_baseline"], selected);
+    assert_eq!(canonical["effective_baseline"], ancestor);
+    assert_eq!(canonical["proposal"], head);
+    assert_eq!(canonical["comparison_mode"], "merge-base");
+    #[cfg(feature = "server")]
+    {
+        let output = Command::new(env!("CARGO_BIN_EXE_flowdiff"))
+            .current_dir(&scratch.0)
+            .args(["review", "--repo"])
+            .arg(repo.path())
+            .args([
+                "--base",
+                &selected,
+                "--head",
+                &head,
+                "--merge-base",
+                "--artifact",
+                "comparison.json",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", stderr(&output));
+        let artifact: serde_json::Value =
+            serde_json::from_slice(&fs::read(scratch.join("comparison.json")).unwrap()).unwrap();
+        let index: serde_json::Value =
+            serde_json::from_slice(&fs::read(out.join("index.json")).unwrap()).unwrap();
+        assert_eq!(artifact["canonical"], canonical);
+        assert_eq!(artifact["canonical_sha256"], index["canonical_sha256"]);
+    }
+}
+
+#[test]
+fn local_verifier_preserves_legacy_sites_but_rejects_missing_and_duplicate_entries() {
+    let repo = Repo::new();
+    let base = repo.git(&["rev-parse", "HEAD"]);
+    let head = repo.change_and_commit();
+    let scratch = Scratch::new();
+    let out = scratch.join("site");
+    assert!(review(&repo, &base, &head, &out, &[]).status.success());
+    let verify = || csb(&["verify", "--dir", out.to_str().unwrap()]);
+    let load = |name| {
+        serde_json::from_slice::<serde_json::Value>(&fs::read(out.join(name)).unwrap()).unwrap()
+    };
+    let mut manifest = load("manifest.json");
+    let mut index = load("index.json");
+    let save = |name, doc: &serde_json::Value| {
+        fs::write(out.join(name), serde_json::to_vec(doc).unwrap()).unwrap()
+    };
+    let files = manifest["files"].as_array_mut().unwrap();
+    files.retain(|entry| entry["path"] != "canonical.json");
+    save("manifest.json", &manifest);
+    assert_eq!(verify().status.code(), Some(1));
+    // Synthetic v1 compatibility case: the original index had no canonical route.
+    fs::remove_file(out.join("canonical.json")).unwrap();
+    index["routes"].as_object_mut().unwrap().remove("canonical");
+    index.as_object_mut().unwrap().remove("canonical_sha256");
+    index.as_object_mut().unwrap().remove("comparison_mode");
+    save("index.json", &index);
+    let bytes = fs::read(out.join("index.json")).unwrap();
+    let digest = flowdiff::csb_site::sha256(&bytes);
+    manifest["content_sha256"] = serde_json::json!(digest);
+    let files = manifest["files"].as_array_mut().unwrap();
+    let entry = files
+        .iter_mut()
+        .find(|entry| entry["path"] == "index.json")
+        .unwrap();
+    entry["bytes"] = serde_json::json!(bytes.len());
+    entry["sha256"] = serde_json::json!(digest);
+    save("manifest.json", &manifest);
+    let accepted = verify();
+    assert!(accepted.status.success(), "{}", stderr(&accepted));
+    let files = manifest["files"].as_array_mut().unwrap();
+    files.push(files[0].clone());
+    save("manifest.json", &manifest);
+    assert_eq!(verify().status.code(), Some(1));
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_source_directory_is_not_a_verified_local_artifact() {
+    let repo = Repo::new();
+    let base = repo.git(&["rev-parse", "HEAD"]);
+    let head = repo.change_and_commit();
+    let scratch = Scratch::new();
+    let out = scratch.join("site");
+    assert!(review(&repo, &base, &head, &out, &[]).status.success());
+    fs::rename(out.join("sources"), scratch.join("moved")).unwrap();
+    std::os::unix::fs::symlink(scratch.join("moved"), out.join("sources")).unwrap();
+    let verified = csb(&["verify", "--dir", out.to_str().unwrap()]);
+    assert_eq!(verified.status.code(), Some(1));
+    assert!(stderr(&verified).contains("Linked"));
 }
 
 #[test]
@@ -431,8 +578,13 @@ impl Drop for Server {
 }
 
 fn start_server(directory: &Path) -> (Server, String) {
+    start_server_with_args(directory, &[])
+}
+
+fn start_server_with_args(directory: &Path, extra: &[&str]) -> (Server, String) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_csb"))
         .args(["serve", "--dir", directory.to_str().unwrap(), "--port", "0"])
+        .args(extra)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -447,16 +599,73 @@ fn start_server(directory: &Path) -> (Server, String) {
 }
 
 fn get(url: &str, path: &str) -> String {
+    request(url, "GET", path)
+}
+
+fn request(url: &str, method: &str, path: &str) -> String {
     let address = url.trim_start_matches("http://").trim_end_matches('/');
     let mut stream = TcpStream::connect(address).unwrap();
     write!(
         stream,
-        "GET {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+        "{method} {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
     )
     .unwrap();
     let mut response = Vec::new();
     stream.read_to_end(&mut response).unwrap();
     String::from_utf8_lossy(&response).into_owned()
+}
+
+#[test]
+fn serve_resolves_nested_public_directory_indexes_without_leaking_unlisted_files() {
+    use flowdiff::csb_site::sha256;
+    use serde_json::json;
+
+    let scratch = Scratch::new();
+    let out = scratch.join("public");
+    fs::create_dir_all(out.join("preview/v0.2.0-rc.1/workspace")).unwrap();
+    fs::create_dir_all(out.join("workspace")).unwrap();
+    fs::create_dir_all(out.join("private")).unwrap();
+    let files = [
+        ("index.html", "landing"),
+        ("index.json", "{}"),
+        ("preview/v0.2.0-rc.1/index.html", "nested landing"),
+        (
+            "preview/v0.2.0-rc.1/workspace/index.html",
+            "nested workspace",
+        ),
+        ("workspace/index.html", "workspace"),
+    ];
+    let entries = files.map(|(path, body)| {
+        fs::write(out.join(path), body).unwrap();
+        json!({"path":path,"bytes":body.len(),"sha256":sha256(body.as_bytes())})
+    });
+    fs::write(out.join("private/index.html"), "unlisted private content").unwrap();
+    let manifest = json!({"schema_version":"csb-public-site-v1","files":entries}).to_string();
+    fs::write(out.join("site-manifest.json"), &manifest).unwrap();
+    let receipt = sha256(manifest.as_bytes());
+    let (_server, url) = start_server_with_args(&out, &["--site-sha256", &receipt]);
+    for (path, body) in [
+        ("/", "landing"),
+        ("/workspace/", "workspace"),
+        ("/preview/v0.2.0-rc.1/", "nested landing"),
+        ("/preview/v0.2.0-rc.1/workspace/", "nested workspace"),
+    ] {
+        let response = get(&url, path);
+        assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+        assert!(response.ends_with(body), "{response}");
+        let head = request(&url, "HEAD", path);
+        assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+        assert!(head.ends_with("\r\n\r\n"), "{head}");
+    }
+    for path in [
+        "/workspace/../private/",
+        "/preview/v0.2.0-rc.1/missing/",
+        "/private/",
+        "/%2e%2e/private/",
+        "invalid-target/",
+    ] {
+        assert!(get(&url, path).starts_with("HTTP/1.1 404"), "{path}");
+    }
 }
 
 #[test]
@@ -476,6 +685,10 @@ fn serve_returns_the_generated_site() {
     assert!(index.contains("CodeShouldBehave"));
     let json = get(&url, "/index.json");
     assert!(json.contains("csb-local-review-v1"));
+    assert!(!index.contains("Access-Control-Allow-Origin"));
+    assert!(get(&url, "/canonical.json").contains("csb-findings-v1"));
+    fs::write(out.join("private.txt"), "unlisted").unwrap();
+    assert!(get(&url, "/private.txt").starts_with("HTTP/1.1 404"));
     let traversal = get(&url, "/%2e%2e/manifest.json");
     assert!(traversal.starts_with("HTTP/1.1 404"), "{traversal}");
 }
@@ -654,6 +867,26 @@ fn design_context_accepts_a_confirmed_local_file() {
     let artifact: serde_json::Value =
         serde_json::from_slice(&fs::read(out.join("artifact.json")).unwrap()).unwrap();
     assert_eq!(artifact["authority"], "confirmed");
+
+    for (field, wrong) in [
+        ("/repository/name", "another-checkout"),
+        ("/repository/provider", "github"),
+        ("/commit", base.as_str()),
+    ] {
+        let mut invalid = context.clone();
+        *invalid.pointer_mut(field).unwrap() = wrong.into();
+        fs::write(&context_path, serde_json::to_vec(&invalid).unwrap()).unwrap();
+        let rejected = scratch.join("rejected");
+        let result = review(
+            &repo,
+            &base,
+            &head,
+            &rejected,
+            &["--design-context", context_path.to_str().unwrap()],
+        );
+        assert!(!result.status.success(), "{field}");
+        assert!(!rejected.exists(), "{field}");
+    }
 }
 
 #[cfg(not(feature = "server"))]

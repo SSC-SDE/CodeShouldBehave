@@ -825,5 +825,87 @@ pub struct DesignDelta {
     pub mermaid: String,
 }
 
+impl DesignEvidence {
+    pub(crate) fn canonical(
+        &self,
+        scope: &ScopeRecord,
+        side: &'static str,
+        producer: &'static str,
+        symbol: &str,
+    ) -> Option<crate::findings::Evidence> {
+        if self.repository != scope.primary_repository
+            || !safe_path(&self.path, scope)
+            || self.producer_version != producer
+            || !matches!(
+                self.resolution,
+                DesignResolution::ObservedStructure | DesignResolution::ResolvedReference
+            )
+        {
+            return None;
+        }
+        Some(crate::findings::Evidence {
+            side,
+            commit: self.commit.as_str().into(),
+            path: self.path.clone(),
+            blob: self.blob.clone(),
+            range: [self.start_line, 0, self.end_line, 0],
+            symbol: symbol.into(),
+            producer,
+        })
+    }
+}
+
+impl DesignDelta {
+    pub(crate) fn append_canonical(
+        &self,
+        report: &mut crate::findings::CanonicalReport,
+        scope: &ScopeRecord,
+        before: &DesignVersion,
+        after: &DesignVersion,
+    ) {
+        let mut index = std::collections::BTreeMap::new();
+        for (side, key, version) in [
+            ("before", "hld_before", before),
+            ("after", "hld_after", after),
+        ] {
+            let c = &version.coverage;
+            report.profile(
+                key,
+                crate::findings::ProfileCoverage {
+                    complete: c.complete && c.enumeration_complete,
+                    indexed: c.indexed,
+                    failed: c.failed,
+                    deferred: c.deferred,
+                    unsupported: c.unsupported,
+                },
+            );
+            for item in &version.evidence {
+                index.insert(item.id.as_str(), (side, item));
+            }
+        }
+        for change in &self.changes {
+            let symbol = change
+                .element_id
+                .as_ref()
+                .or(change.relation_id.as_ref())
+                .unwrap_or(&change.id);
+            let evidence = change
+                .evidence_ids
+                .iter()
+                .filter_map(|id| {
+                    let &(side, item) = index.get(id.as_str())?;
+                    item.canonical(scope, side, HLD_GENERATOR_VERSION, symbol)
+                })
+                .collect();
+            report.advisory(
+                &change.id,
+                "hld_structure_candidate",
+                change.kind == "modified",
+                evidence,
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;
