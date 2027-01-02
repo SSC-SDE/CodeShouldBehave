@@ -146,6 +146,12 @@ pub fn incomplete(result: &AnalysisResult) -> bool {
         || coverage.failed > 0
         || coverage.deferred > 0
         || !result.review.warnings.is_empty()
+        || matches!(result.canonical.outcome(), "FAILED" | "PARTIAL_FAILURE")
+        || result
+            .review
+            .context
+            .iter()
+            .any(|source| !source.notes.is_empty())
         || result
             .review
             .files

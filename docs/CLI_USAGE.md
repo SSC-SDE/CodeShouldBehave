@@ -45,8 +45,9 @@ use `csb_site::emit_with_design(directory, result, grants, design)`.
 `--context` includes the selected context in your private local report. Rust
 callers must explicitly grant `Graph`, `Source` and `Export` for the primary
 scope and every included context. If permissions narrow, analyze again with
-a narrower scope before exporting. Missing patches and truncated findings
-mark the review incomplete (exit `1`), even when source indexing succeeded.
+a narrower scope before exporting. Failed or partially failed analysis,
+missing patches, truncated findings and omissions from requested context mark
+the review incomplete (exit `1`), even when source indexing succeeded.
 
 ## Legacy source profile
 

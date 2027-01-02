@@ -35,8 +35,7 @@ struct Repo {
 }
 
 impl Repo {
-    #[cfg(feature = "server")]
-    fn bare() -> Self {
+    fn empty() -> Self {
         let scratch = Scratch::new();
         let repo = Self { scratch };
         repo.git(&["init", "-q"]);
@@ -46,11 +45,7 @@ impl Repo {
     }
 
     fn new() -> Self {
-        let scratch = Scratch::new();
-        let repo = Self { scratch };
-        repo.git(&["init", "-q"]);
-        repo.git(&["config", "user.name", "csb test"]);
-        repo.git(&["config", "user.email", "test@example.invalid"]);
+        let repo = Self::empty();
         repo.write(
             "src/lib.rs",
             "fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n",
@@ -613,6 +608,79 @@ fn explicit_context_is_included_in_the_local_report() {
 }
 
 #[test]
+fn parser_failures_cannot_produce_a_complete_review() {
+    let repo = Repo::empty();
+    repo.write("lib.rs", "pub fn value() -> i32 { 1 }\n");
+    let valid = repo.commit("valid");
+    repo.write("lib.rs", "pub fn value( {\n");
+    let broken = repo.commit("broken");
+    repo.write("lib.rs", "pub fn value( {{\n");
+    let still_broken = repo.commit("still broken");
+    let scratch = Scratch::new();
+    for (base, head, outcome) in [
+        (&valid, &broken, "PARTIAL_FAILURE"),
+        (&broken, &still_broken, "FAILED"),
+    ] {
+        let out = scratch.join(outcome);
+        let output = review(&repo, base, head, &out, &["--summary", "json"]);
+        assert_review_status(&output, &out, true);
+        let canonical: serde_json::Value =
+            serde_json::from_slice(&fs::read(out.join("canonical.json")).unwrap()).unwrap();
+        assert_eq!(canonical["outcome"], outcome);
+    }
+}
+
+#[test]
+fn context_limits_and_empty_selections_affect_review_status_without_leaking_notes() {
+    let repo = Repo::new();
+    let base = repo.git(&["rev-parse", "HEAD"]);
+    let head = repo.change_and_commit();
+    let context = Repo::empty();
+    for n in 0..40 {
+        context.write(&format!("clients/{n}.rs"), "fn client() {}\n");
+    }
+    let exact = context.commit("40 files");
+    context.write("clients/extra.rs", "fn extra() {}\n");
+    context.write("hidden/private.rs", "binary\0content");
+    let over = context.commit("41 files and a binary outside clients");
+    let scratch = Scratch::new();
+    let manifest = scratch.join("scope.tsv");
+    for (case, commit, scope, incomplete) in [
+        ("exact", &exact, "clients", false),
+        ("over", &over, "clients", true),
+        ("empty", &over, "missing", true),
+        ("binary", &over, "hidden", true),
+    ] {
+        fs::write(
+            &manifest,
+            format!(
+                "repository\tConsumer\t{}\t{commit}\t{scope}\t-\n",
+                context.path().display()
+            ),
+        )
+        .unwrap();
+        let out = scratch.join(case);
+        let output = review(
+            &repo,
+            &base,
+            &head,
+            &out,
+            &["--summary", "json", "--context", manifest.to_str().unwrap()],
+        );
+        assert_review_status(&output, &out, incomplete);
+        let summary = fs::read_to_string(out.join("summary.md")).unwrap();
+        assert!(!summary.contains("private.rs") && !summary.contains("Consumer"));
+        if case == "over" {
+            assert!(
+                fs::read_to_string(out.join("index.html"))
+                    .unwrap()
+                    .contains("Stopped at 40 files")
+            );
+        }
+    }
+}
+
+#[test]
 fn omitted_patch_marks_every_review_surface_incomplete() {
     let repo = Repo::new();
     let base = repo.git(&["rev-parse", "HEAD"]);
@@ -624,23 +692,36 @@ fn omitted_patch_marks_every_review_surface_incomplete() {
     let scratch = Scratch::new();
     let out = scratch.join("out");
     let output = review(&repo, &base, &head, &out, &["--summary", "json"]);
-    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_review_status(&output, &out, true);
+}
+
+fn assert_review_status(output: &Output, out: &Path, incomplete: bool) {
+    assert_eq!(
+        output.status.code(),
+        Some(i32::from(incomplete)),
+        "{}",
+        stderr(output)
+    );
     let summary: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(summary["incomplete"], true);
-    assert_eq!(summary["verdict"]["kind"], "incomplete");
+    assert_eq!(summary["incomplete"], incomplete);
+    assert_eq!(summary["verdict"]["kind"] == "incomplete", incomplete);
     for name in ["index.json", "manifest.json"] {
         let doc: serde_json::Value =
             serde_json::from_slice(&fs::read(out.join(name)).unwrap()).unwrap();
-        assert_eq!(doc["incomplete"], true, "{name}");
+        assert_eq!(doc["incomplete"], incomplete, "{name}");
+        if name == "index.json" {
+            assert_eq!(doc["verdict"], summary["verdict"]);
+        }
     }
-    assert!(
+    assert_eq!(
         fs::read_to_string(out.join("summary.md"))
             .unwrap()
-            .contains("Coverage is incomplete")
+            .contains("Coverage is incomplete"),
+        incomplete
     );
     let verified = csb(&["verify", "--dir", out.to_str().unwrap()]);
     assert!(verified.status.success());
-    assert!(stderr(&verified).contains("incomplete"));
+    assert_eq!(stderr(&verified).contains("incomplete"), incomplete);
 }
 
 #[test]
@@ -799,7 +880,7 @@ fn serve_rejects_directories_without_review_output() {
 #[cfg(feature = "server")]
 #[test]
 fn auto_design_emits_provisional_hld_and_lld() {
-    let repo = Repo::bare();
+    let repo = Repo::empty();
     let base = repo.cargo_workspace();
     let head = repo.change_workspace();
     let scratch = Scratch::new();
@@ -834,7 +915,7 @@ fn auto_design_emits_provisional_hld_and_lld() {
 #[cfg(feature = "server")]
 #[test]
 fn auto_design_is_deterministic() {
-    let repo = Repo::bare();
+    let repo = Repo::empty();
     let base = repo.cargo_workspace();
     let head = repo.change_workspace();
     let scratch = Scratch::new();
