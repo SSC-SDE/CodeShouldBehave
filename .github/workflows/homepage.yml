@@ -2,13 +2,8 @@ name: Public homepage
 on:
   push:
     branches: [main]
-    paths: ['website/**', 'scripts/homepage.py', '.github/workflows/homepage.yml']
+    paths: ['website/**', 'scripts/homepage.py', 'src/landing/favicon.png', 'LICENSE', 'THIRD_PARTY_NOTICES.md', '.github/workflows/homepage.yml']
   workflow_dispatch:
-    inputs:
-      rollback:
-        description: Restore the verified pre-cutover site
-        type: boolean
-        default: false
 permissions: {}
 concurrency:
   group: csb-public-controller-${{ github.repository_id }}
@@ -34,18 +29,15 @@ jobs:
           test "$(gh api repos/$GITHUB_REPOSITORY/commits/main --jq .sha)" = "$GITHUB_SHA"
           gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?per_page=100" | jq -e '
             .total_count == (.artifacts | length) and
-            (([.artifacts[] | select(.expired == false) | .size_in_bytes] | add // 0) + 73400320 <= 180355072)'
-      - name: Verify the retained workspace and build the site
-        env:
-          ROLLBACK: ${{ inputs.rollback }}
+            (([.artifacts[] | select(.expired == false) | .size_in_bytes] | add // 0) + 8388608 <= 180355072)'
+      - name: Verify and build only the homepage and sample
         run: |
-          flags=()
-          if [[ $ROLLBACK == true ]]; then flags+=(--rollback); fi
-          python3 -B scripts/homepage.py "$RUNNER_TEMP/site" "${flags[@]}"
+          python3 -B -m unittest discover -s tests -p homepage_test.py
+          python3 -B scripts/homepage.py "$RUNNER_TEMP/site"
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9
         with:
           path: ${{ runner.temp }}/site
-          include-hidden-files: true
+          include-hidden-files: false
           retention-days: 1
   publish:
     needs: stage

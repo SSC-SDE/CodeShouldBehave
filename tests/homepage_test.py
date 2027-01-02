@@ -1,52 +1,44 @@
-import json
+from html.parser import HTMLParser
 from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from urllib.parse import urljoin, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
-import homepage as home
+import homepage
+
+
+class Links(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.urls = []
+
+    def handle_starttag(self, tag, attrs):
+        self.urls.extend(value for key, value in attrs if key in ('href', 'src'))
 
 
 class HomepageTests(unittest.TestCase):
-    def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
-        self.files = {'index.html': (home.ROOT / 'src/landing.html').read_bytes(),
-                      'index.json': b'{}', 'workspace/index.html': b'workspace',
-                      'reviews/1/manifest.json': b'original', 'expired/old.json': b'gone'}
-        manifest = home.site.canonical({'schema_version': 'csb-public-site-v1',
-            'observed_at': '2026-11-20T19:11:08Z',
-            'files': [home.entry(p, self.files[p]) for p in sorted(self.files)]})
-        self.files['site-manifest.json'] = manifest
-        pinned = patch.object(home, 'BASE', home.site.digest(manifest))
-        pinned.start()
-        self.addCleanup(pinned.stop)
+    def test_demo_assets_and_retirement_links_resolve_without_archive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'CodeShouldBehave'
+            homepage.assemble(root)
+            for removed in ('workspace', 'reviews', 'expired', 'index.json', 'site-manifest.json', 'assets/workspace.js'):
+                self.assertFalse((root / removed).exists(), removed)
+            for path in ('index.html', 'home/sample.html', '404.html'):
+                links = Links()
+                links.feed((root / path).read_text())
+                for href in links.urls:
+                    url = urlsplit(urljoin('https://ssc-sde.github.io/CodeShouldBehave/' + path, href))
+                    if url.hostname == 'ssc-sde.github.io':
+                        target = Path(tmp) / url.path.lstrip('/')
+                        if url.path.endswith('/'):
+                            target /= 'index.html'
+                        self.assertTrue(target.is_file(), href)
 
-    def fetch(self, url, cap):
-        return self.files[url.removeprefix(home.ORIGIN)]
-
-    def test_redeploy_and_rollback_preserve_public_history(self):
-        original = self.files.copy()
-        for generation in ('deploy', 'refresh', 'rollback'):
-            dest = self.root / generation
-            home.assemble(dest, generation == 'rollback', self.fetch)
-            self.files = {p.relative_to(dest).as_posix(): p.read_bytes()
-                          for p in dest.rglob('*') if p.is_file()}
-            for path in ('index.json', 'workspace/index.html', 'reviews/1/manifest.json', 'expired/old.json'):
-                self.assertEqual(self.files[path], original[path])
-            if generation != 'rollback':
-                self.assertNotEqual(self.files['index.html'], original['index.html'])
-                self.assertIn('home/sample.html', self.files)
-        self.assertEqual(self.files, original)
-
-    def test_modified_inventory_or_report_is_refused(self):
-        manifest = json.loads(self.files['site-manifest.json'])
-        manifest['files'].pop()
-        with self.assertRaises(ValueError):
-            home.baseline(home.site.canonical(manifest), self.files['index.html'])
-        self.files['reviews/1/manifest.json'] = b'changed'
-        with self.assertRaises(home.ci.Refusal):
-            home.assemble(self.root / 'bad', get=self.fetch)
+    def test_old_output_cannot_be_reused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'reviews').mkdir()
+            with self.assertRaises(FileExistsError):
+                homepage.assemble(root)

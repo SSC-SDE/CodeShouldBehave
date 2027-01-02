@@ -106,7 +106,7 @@ The GitHub Action compares the exact base and head. Findings are advisory, not m
 <summary><strong>Documentation and contributing</strong></summary>
 
 - [GitHub Action setup](https://github.com/SSC-SDE/CodeShouldBehave-Action#readme) · [CLI and Docker releases](https://github.com/SSC-SDE/CodeShouldBehave/releases/tag/v0.2.0-rc.6)
-- [Published workspace](https://ssc-sde.github.io/CodeShouldBehave/workspace/) · [Public report guide](docs/PUBLIC_MVP_USAGE.md)
+- [Interactive demo](https://ssc-sde.github.io/CodeShouldBehave/#report) · [Full sample report](https://ssc-sde.github.io/CodeShouldBehave/home/sample.html)
 - [Build and contribute](CONTRIBUTING.md) · [Report a security issue privately](SECURITY.md) · [Changelog](CHANGELOG.md)
 - [MIT license](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md) · [Font notices](src/fonts/README.md)
 
