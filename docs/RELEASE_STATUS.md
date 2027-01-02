@@ -1,4 +1,8 @@
-# Linux release checkpoint
+# Historical Linux release checkpoints
+
+For current downloads and checksums see the [interactive CLI release](https://github.com/SSC-SDE/CodeShouldBehave/releases/latest).
+The following records describe earlier canary builds and the retired hosted
+workspace. Their deployment claims apply only to the recorded runs.
 
 CodeShouldBehave is the public MIT-licensed project at
 https://github.com/SSC-SDE/CodeShouldBehave (repository ID 1423092555).
@@ -280,11 +284,11 @@ Final site: 55,894,647 bytes, seven reports, manifest hash
 `8db9c0186d3ba946ac185c65c0b336862431b44a790a0776e80ee6a3283951d4`.
 The exact signed promotion receipt was cryptographically verified again locally.
 
-[The homepage is live](https://ssc-sde.github.io/CodeShouldBehave/).
+The former homepage was deployed successfully.
 Desktop light/mobile dark, all image/font loading, the workspace CTA and the
 retained PR24 HLD/LLD/exact-source journey passed in Chrome. All six unselected
-original manifests remain byte-identical and accessible; exactly the two
-approved obsolete versions have expiry records and no longer serve source.
+original manifests were byte-identical and accessible at that checkpoint; the two
+approved obsolete versions had expiry records and no longer served source.
 Details and actual receipt identities are in
 [the progress tracker](implementation-progress.md#landing-page-deployed-and-approved-history-retired).
 App activation and broader beta launch remain separate, unpassed gates.

@@ -1,6 +1,11 @@
-# CI templates
+# Legacy CI templates
 
-Copy the file for your provider into the repository you want reviewed.
+For new GitHub installations, use the [Checks-only Action](https://github.com/SSC-SDE/CodeShouldBehave-Action#install).
+It requires no checkout or write permissions and does not host reports.
+
+These templates remain for existing installations. The GitHub template below
+uses a different Action, requests write permissions and enables Pages. It can
+replace an existing site. Do not use it for the Checks-only setup.
 
 | Provider | Template | Destination |
 |---|---|---|

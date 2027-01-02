@@ -1,8 +1,10 @@
-# Activation checkpoint
+# Archived activation checkpoint
 
-**Current status (November 6, 2026 IST):** the Actions/Pages installation is active
-and the live check-to-Focus/HLD/LLD/source journey passed. See
-[release evidence](RELEASE_STATUS.md) and [current usage](PUBLIC_MVP_USAGE.md).
+The Actions/Pages publisher and hosted workspace are retired. For current
+installation, see the [project README](../README.md).
+
+**November 6, 2026 IST:** the Actions/Pages installation was active and the
+check-to-Focus/HLD/LLD/source journey passed. See [release evidence](RELEASE_STATUS.md).
 The October 25 text below is retained as historical preparation evidence, not
 current installation instructions. GitHub App provisioning is a separate
 [proposed plan](GITHUB_APP_ONBOARDING_PLAN.md).

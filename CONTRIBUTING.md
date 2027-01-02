@@ -1,8 +1,13 @@
 # Contributing
 
-CodeShouldBehave is a deterministic Rust review engine with a browser workspace.
-The public CI profile analyzes explicit public Git objects; it never builds or
-runs the pull request under review. AI is not required.
+CodeShouldBehave compares committed Rust source without building or running it.
+The CLI and Docker image generate local interactive reports. The
+[GitHub Action](https://github.com/SSC-SDE/CodeShouldBehave-Action) produces
+a Checks summary. AI is not required.
+
+For release-specific changes, start from the [RC6 source](https://github.com/SSC-SDE/CodeShouldBehave/tree/v0.2.0-rc.6).
+The default branch also contains older server and workspace code. The public
+site serves the homepage and synthetic example, not user reports.
 
 Start from an issue or a focused change with a reproducible expected result.
 Keep unsupported, incomplete and deferred outcomes explicit. A structural graph

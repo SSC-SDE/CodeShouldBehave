@@ -1,5 +1,37 @@
 # `csb` — local behavioral review
 
+## Current installation
+
+[Download and verify RC6](https://github.com/SSC-SDE/CodeShouldBehave/releases/tag/v0.2.0-rc.6)
+for Linux AMD64 or ARM64. Put `csb` on your `PATH`. To build the same release,
+use the verified source archive from that release, not the default branch.
+
+From a clean checkout with two commits, choose a new or empty output directory:
+
+```sh
+csb review --repo . --base "$(git rev-parse HEAD~1)" --head "$(git rev-parse HEAD)" --out-dir review/
+csb verify --dir review/
+csb serve --dir review/ --open
+```
+
+Exit code `1` from `review` means coverage is incomplete. Check **Coverage
+and provenance** before relying on a comparison. Keep private reports local.
+
+For [Docker](https://github.com/SSC-SDE/CodeShouldBehave/pkgs/container/csb),
+`latest` tracks the default image. To reproduce RC6:
+
+```sh
+docker run --rm ghcr.io/ssc-sde/csb@sha256:a04f547c4e765174ab1142dfe48a46207b607fcb37b335c34f389512c75d3970 version
+```
+
+For public same-repository PRs, use the [Checks-only Marketplace Action](https://github.com/SSC-SDE/CodeShouldBehave-Action#install).
+It provides a GitHub summary, not a hosted copy of your report.
+
+## Legacy source profile
+
+The remaining reference describes the older source tree and v0.6.0 container.
+Its flags, artifact format and optional features are not an RC6 installation guide.
+
 `csb` compares two exact Git commits and writes a self-contained review site:
 source diff, structural architecture map, flow landmarks, cross-file call
 candidates and an explicit coverage record.
@@ -16,15 +48,7 @@ It is deliberately narrow:
 - **Never overwrites.** `--out-dir` may be a new path or an empty directory;
   any existing artifact is refused.
 
-## Install
-
-For automatic summaries on public, same-repository Rust pull requests, use the
-[GitHub Marketplace Action](https://github.com/marketplace/actions/codeshouldbehave-architecture-review).
-It does not publish the interactive CLI report. For local use, see the
-[published RC5 Linux downloads and checksums](https://github.com/SSC-SDE/CodeShouldBehave/releases/tag/v0.2.0-rc.5)
-and the [RC5 container](https://github.com/SSC-SDE/CodeShouldBehave/pkgs/container/csb).
-
-Container for the legacy source profile documented below:
+## Legacy installation
 
 ```sh
 docker pull ghcr.io/ssc-sde/csb:v0.6.0
@@ -32,7 +56,7 @@ docker run --rm ghcr.io/ssc-sde/csb:v0.6.0 --help
 ```
 
 For CI, pin the immutable digest instead of a moving tag; see
-[`templates/csb-ci/README.md`](./templates/csb-ci/README.md).
+[legacy CI templates](../templates/csb-ci/README.md).
 
 From source:
 
@@ -40,7 +64,7 @@ From source:
 cargo install --path . --bin csb
 ```
 
-## Quick start
+## Legacy quick start
 
 ```sh
 # Pick an exact pair
@@ -203,26 +227,11 @@ Print the version or command help.
 | `4` | Internal error: invariant violation or artifact write failure. |
 | `5` | AI/provider failure: invalid output, citation, timeout or provider error. The deterministic review is unchanged. |
 
-## CI integration
+## Legacy CI integration
 
-Ready-to-copy templates live in [`templates/csb-ci/`](../templates/csb-ci/):
-
-- GitHub Actions posts or updates one pull-request summary comment and uploads
-  the interactive review as an artifact.
-- GitLab CI and Bitbucket Pipelines publish the review as a pipeline artifact.
-
-All templates pass exact commit IDs from the provider. `--allow-dirty` is used
-because CI worktrees commonly contain untracked build outputs.
-
-The GitHub Actions template verifies the manifest after generation. An optional
-companion workflow (`github-actions-pages.yml`) deploys the report to the
-adopter's own GitHub Pages. Set the repository variable `CSB_PAGES` to `true`
-and choose **GitHub Actions** as the Pages source. The companion runs on the
-default branch after the review run, because Pages branch protection commonly
-rejects pull-request refs. Reports are never committed: Pages receives the
-run's temporary output directory, and a new pull request replaces the previous
-report. Fork pull requests still receive the summary comment and artifact but
-are not deployed.
+The [older templates](../templates/csb-ci/) use a different integration.
+They can publish source-bearing artifacts, post comments or replace a Pages
+deployment. They are not required by the current Marketplace Action.
 
 ## Determinism and verification
 

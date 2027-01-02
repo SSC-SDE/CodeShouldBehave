@@ -1,32 +1,32 @@
 # CodeShouldBehave
 
-CodeShouldBehave shows how a pull request changes Rust structure and local
-behavior. Open the PR's **CodeShouldBehave / Architecture** check, then follow
-HLD → component → LLD declaration/function → exact baseline/proposal source.
-The same dark workspace provides combined, before/after and split/unified views.
+Compare two Rust commits without running the reviewed code. Try the
+[interactive sample](https://ssc-sde.github.io/CodeShouldBehave/#report),
+[download the Linux CLI](https://github.com/SSC-SDE/CodeShouldBehave/releases/tag/v0.2.0-rc.6)
+or [use Docker](https://github.com/SSC-SDE/CodeShouldBehave/pkgs/container/csb).
+For public, same-repository pull requests, use the
+[Checks-only GitHub Action](https://github.com/SSC-SDE/CodeShouldBehave-Action#install).
+It does not upload or host your report.
 
 **Open source · MIT · experimental.** Created by Shankhya Subhra Chatterjee,
 with contributor attribution retained in [LICENSE](../LICENSE). Development,
 issues and contributions belong in the public
 [CodeShouldBehave repository](https://github.com/SSC-SDE/CodeShouldBehave).
 
-## Current status
+## Archived public CI profile
 
-The repository's **Actions → Architecture check → hosted Focus dashboard** demo
-is working. The [public index](https://ssc-sde.github.io/CodeShouldBehave/index.json)
-currently lists five published reports (PRs 24, 48, 53, 63 and 80); open one in
-the workspace to inspect HLD, LLD and exact baseline/proposal source diffs.
-[Controller 43828772901](https://github.com/SSC-SDE/CodeShouldBehave/actions/runs/43828772901)
-passed its plan/publish evidence stage on merged `main` without a new deployment.
-This is own-repository acceptance, not a general hosted-service or capacity claim.
+**The hosted workspace, report index and automatic publisher are retired.**
+The remainder describes the former deployment for maintainers of older
+installations. It is not a setup guide for the current product. Do not enable
+the old controller alongside the standalone homepage.
 
-The deployed [signed Linux release](https://github.com/SSC-SDE/CodeShouldBehave/releases/tag/canary-6b5fce6073fe)
+The former [signed Linux release](https://github.com/SSC-SDE/CodeShouldBehave/releases/tag/canary-6b5fce6073fe)
 passed signature, checksum, production bootstrap and native sandbox verification.
 See [release evidence](RELEASE_STATUS.md).
 
 | Installation | Status | Maintainer setup | Reviewer entry |
 | --- | --- | --- | --- |
-| Repository Actions + Pages | Working on this repository; available for reviewed public-repo setup | Confirm paths/components, prepare pinned config/workflows, configure Pages and budget controls, approve activation | Architecture check → Open CodeShouldBehave report → Focus |
+| Repository Actions + Pages | Retired | Not required for the current Action | Historical report links no longer resolve |
 | GitHub App install-and-confirm | In development; not available for installation yet | Target: install App, choose repo, preview/confirm scope in browser | Automatic App check → Focus |
 
 Cloning the project or installing the registered App alone does not currently
@@ -116,7 +116,7 @@ clears them. They are not shared reviewer state, GitHub approval or a privacy
 boundary between projects on the same Pages origin. Feedback exports locally;
 nothing is automatically sent to another person or analytics provider.
 
-## Install on another public repository today
+## Historical installation requirements
 
 This profile is for **one opted-in public repository**. Setup requires a
 base-owned public path policy, confirmed component context, immutable analyzer
@@ -193,7 +193,7 @@ report does not need a reviewer to keep a terminal open.
 The site builder prints its manifest hash/bytes. A restore additionally requires
 the independently trusted previous-site hash and current withdrawal ledger.
 
-## Public landing page
+## Former public landing page
 
 `src/landing.html` and `src/landing.css` supply the Pages root. The assembler
 copies an explicit image/favicon allowlist from `src/landing/` and inventories

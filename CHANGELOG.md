@@ -1,6 +1,12 @@
 # Changelog
 
-## Unreleased: local CLI and container
+## Interactive reviews · v0.2.0-rc.6
+
+- [Linux CLI and Docker](https://github.com/SSC-SDE/CodeShouldBehave/releases/tag/v0.2.0-rc.6) show supported before/after sequences, review questions, build-time and runtime changes, and coverage. Docker `latest` points to the RC6 multi-platform image.
+- The [separately versioned Action](https://github.com/SSC-SDE/CodeShouldBehave-Action/releases/tag/v0.2.1) shows verified sequences inline in GitHub Checks.
+- The [homepage](https://ssc-sde.github.io/CodeShouldBehave/) now serves a synthetic demo. The public workspace and historical report URLs have been retired.
+
+## Earlier development notes: local CLI and container
 
 - Add `csb review`, `serve`, `verify`, `version` and `help` as a network-free,
   exact-commit review path with a self-contained site and a content-addressed

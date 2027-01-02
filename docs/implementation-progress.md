@@ -1,4 +1,7 @@
-# Public implementation progress
+# Historical public implementation progress
+
+For current usage, see the [project README](../README.md). Hosted workspace
+and report links in these historical records are retired.
 
 This tracks the public Phase 6 continuation; private historical records are not
 copied into this repository. Branch: `phase-6`; PR base: `main`.
@@ -1602,9 +1605,7 @@ is claimed; deployed release still predates these fixes.
   [42494668980](https://github.com/SSC-SDE/CodeShouldBehave/actions/runs/42494668980)
   passed plan, native analysis, signed publication, Pages deployment, live
   readback, receipt commit and Architecture-check delivery.
-- Live workspace:
-  https://ssc-sde.github.io/CodeShouldBehave/workspace/
-  serves the redesigned workspace CSS byte-for-byte:
+- The former public workspace served the redesigned workspace CSS byte-for-byte:
   `0fe1c422676f56f459367e77c5912b155e9425cea365b79109a8ba3aaee8391f`.
   The verified site manifest is
   `3aeb13fa55e3efb9d6a87ba144590b717477876d32f206e818e6a449c94fe795`,

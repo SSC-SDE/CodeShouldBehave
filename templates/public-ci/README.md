@@ -1,8 +1,9 @@
-# Public repository CI templates
+# Archived public repository CI templates
 
-Files in this template directory are inert until installed. The upstream
-repository now has active copies under `.github/workflows/` and a verified live
-PR demo. Copying templates into another repository does not supply its consent,
+The upstream hosted workspace and report publisher are retired. For new
+installations use the [Checks-only Action](https://github.com/SSC-SDE/CodeShouldBehave-Action#install).
+Files in this directory are inert until installed. Copying templates into
+another repository does not supply its consent,
 confirmed architecture, valid budget evidence or Pages configuration. Nothing
 in this directory installs a GitHub App or changes repository visibility.
 `config/public-ci.example.json` is deliberately disabled and contains unresolved
@@ -46,8 +47,7 @@ workflow source, hosted runner and certificate-bound run/attempt.
 
 ## Prerequisites and installation boundary
 
-The own-repository demo has five published reports (PRs 24, 48, 53, 63 and 80)
-in the [live index](https://ssc-sde.github.io/CodeShouldBehave/index.json).
+The former demo's public report index is no longer available.
 Controller [43828772901](https://github.com/SSC-SDE/CodeShouldBehave/actions/runs/43828772901)
 passed its plan/publish evidence stage on merged `main` without a new deployment.
 This does not establish arbitrary-repository, fork or 100+ PR/day capacity
@@ -246,7 +246,7 @@ In [native compatibility probe run 39018952784](https://github.com/SSC-SDE/CodeS
 passed on 22.04, but the engine built on 24.04 failed to start: its runtime needed
 `GLIBC_2.39`, which the analyzer image did not provide. The corrected build image
 requires a new Linux build, release digest and attestation verification, followed
-by actual native execution inside the unchanged sandbox. This historical incompatibility was resolved. The currently deployed release
+by actual native execution inside the unchanged sandbox. This historical incompatibility was resolved. The historical release
 listed above subsequently passed native startup and the live review journey. Do not modify the verified archive or install a
 different libc to bypass this failure.
 
@@ -272,8 +272,8 @@ Direct dashboard entry opens Standard. Complete supported no-change analysis is
 green; detected changes or incomplete coverage require review. No-change is not
 a runtime equivalence guarantee. Studio is the default Focus HLD appearance.
 
-The upstream project has active nudge/controller workflows and a verified hosted
-review journey. This directory remains a template for other repositories.
+The upstream project no longer operates the hosted review journey.
+This directory documents the older installation for existing adopters.
 Their installation, scope confirmation and end-to-end acceptance are separate.
 Checks in this profile are owned by GitHub Actions; App-owned automatic checks
 remain planned. A neutral review-needed result is advisory, not merge approval.
