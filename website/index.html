@@ -65,45 +65,46 @@
           <div>
             <h2>What should I check in this PR?</h2>
             <p>
-              Get a review question in GitHub Checks. Expand the optimistic or
-              pessimistic perspective to see what to test.
+              Start with the review question in GitHub Checks. Follow the
+              before-and-after sequence, then compare inputs.
             </p>
             <a
               class="ink"
-              href="https://github.com/SSC-SDE/CodeShouldBehave-Action/actions/runs/53188788883"
+              href="https://github.com/SSC-SDE/CodeShouldBehave-Action/actions/runs/53285322272"
               target="_blank"
               >View the GitHub run ↗</a
             >
           </div>
           <div id="belowcheck">
             <div class="gh paper">
-              <small>CodeShouldBehave · 1 changed file in scope</small>
-              <p class="warning">Incomplete coverage · review required.</p>
-              <h3>
-                <code>submit_order</code> adds a check before
-                <code>save_order</code>
-              </h3>
+              <small>CodeShouldBehave · 1 changed file in scope ·
+                <span class="warning">Incomplete coverage</span></small>
+              <h3><code>submit_order</code> can now skip <code>save_order</code></h3>
+              <div class="question">
+                <strong>Review first:</strong> Could a caller report success
+                when <code>submit_order</code> returns an error?
+              </div>
+              <p>
+                <strong>Before</strong> · <code>submit_order</code> → <code>save_order</code><br />
+                <strong>After</strong> · <code>submit_order</code> → Return an error
+              </p>
               <p>
                 <strong>Build time</strong> · <code>submit_order</code> now
-                returns a <code>Result</code>.
+                returns a <code>Result</code> instead of <code>()</code>.<br />
+                <strong>Runtime</strong> · The new check can skip
+                <code>save_order</code>. The continuation path still calls it.
               </p>
-              <p>
-                <strong>Runtime</strong> · The function can return an error
-                before <code>save_order</code>.
-              </p>
-              <div class="question">
-                Could a caller report success when <code>save_order</code> was
-                skipped?
-              </div>
               <details>
-                <summary>Optimistic perspective</summary>
+                <summary>Compare inputs</summary>
+                <p>Early return: previously called <code>save_order</code>, now returns before it.</p>
+                <p>Continuation: both versions call <code>save_order</code>.</p>
+              </details>
+              <details>
+                <summary>Optimistic and pessimistic perspectives</summary>
                 <p>
                   Does the continuation path still reach
                   <code>save_order</code> exactly once?
                 </p>
-              </details>
-              <details>
-                <summary>Pessimistic perspective</summary>
                 <p>
                   Could a caller ignore the result of
                   <code>submit_order</code> and assume
@@ -112,7 +113,7 @@
               </details>
               <a
                 class="ink"
-                href="https://github.com/SSC-SDE/CodeShouldBehave-Action/pull/3/files"
+                href="https://github.com/SSC-SDE/CodeShouldBehave-Action/pull/4/files"
                 target="_blank"
                 >Compare changes on GitHub ↗</a
               >
@@ -129,7 +130,7 @@
           </div>
           <div>
             <details open>
-              <summary>GitHub Action · v0.2.0</summary>
+              <summary>GitHub Action · v0.2.1</summary>
               <p>
                 Save as <code>.github/workflows/review.yml</code> in a public
                 repository. Open a same-repository PR, then go to Checks →
@@ -143,7 +144,7 @@ jobs:
   review:
     runs-on: ubuntu-24.04
     steps:
-      - uses: SSC-SDE/CodeShouldBehave-Action@e325e73e8d85a17cb389639cfbbadd535558ce59 # v0.2.0</pre
+      - uses: SSC-SDE/CodeShouldBehave-Action@0c0d4874f857f40a31e90ce2937b7bbe32ac966d # v0.2.1</pre
               >
               <a
                 href="https://github.com/marketplace/actions/codeshouldbehave-architecture-review"

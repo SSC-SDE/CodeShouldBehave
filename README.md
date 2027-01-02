@@ -4,7 +4,7 @@
 
 Compare two commits without running the code.
 
-<a href="https://github.com/marketplace/actions/codeshouldbehave-architecture-review"><img src="docs/readme/action.png" height="30" alt="GitHub Action v0.2.0"></a>
+<a href="https://github.com/marketplace/actions/codeshouldbehave-architecture-review"><img src="docs/readme/action.png" height="30" alt="GitHub Action v0.2.1"></a>
 <a href="https://github.com/SSC-SDE/CodeShouldBehave/releases/tag/v0.2.0-rc.6"><img src="docs/readme/cli.png" height="30" alt="Linux CLI RC6"></a>
 <a href="https://github.com/SSC-SDE/CodeShouldBehave/pkgs/container/csb"><img src="docs/readme/docker.png" height="30" alt="Docker RC6"></a>
 <a href="LICENSE"><img src="docs/readme/license.png" height="30" alt="MIT license"></a>
@@ -16,7 +16,7 @@ Compare two commits without running the code.
   </picture>
 </a>
 
-**[Explore the interactive report →](https://ssc-sde.github.io/CodeShouldBehave/#report)** · [See the GitHub summary](https://github.com/SSC-SDE/CodeShouldBehave-Action/actions/runs/53188788883) (sign-in required)
+**[Explore the interactive report →](https://ssc-sde.github.io/CodeShouldBehave/#report)** · [See the GitHub summary](https://github.com/SSC-SDE/CodeShouldBehave-Action/actions/runs/53285322272) (sign-in required)
 
 ## What changed for the caller?
 
@@ -42,7 +42,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 6
     steps:
-      - uses: SSC-SDE/CodeShouldBehave-Action@e325e73e8d85a17cb389639cfbbadd535558ce59 # v0.2.0
+      - uses: SSC-SDE/CodeShouldBehave-Action@0c0d4874f857f40a31e90ce2937b7bbe32ac966d # v0.2.1
 ```
 
 Open a PR from a branch in the same repository, then go to **Checks → Behaviour review → Summary**. The Action skips forks and private repositories. No checkout, secrets or write permissions required.
