@@ -18,7 +18,7 @@ fn identifier(kind: &str, value: impl Into<String>) -> Result<String, String> {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
 pub struct SecurityDomain(String);
 
 impl SecurityDomain {
@@ -31,7 +31,7 @@ impl SecurityDomain {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
 pub struct RepositoryId {
     security_domain: SecurityDomain,
     provider: String,

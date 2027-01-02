@@ -1,9 +1,12 @@
 use std::collections::BTreeSet;
 use tree_sitter::{Node, ParseOptions, Parser, Point};
 
+#[path = "rust_syntax.rs"]
+mod rust_syntax;
+
 pub(crate) const RUST_PARSER_VERSION: &str = "tree-sitter-rust-0.24.2-core-0.25.10-lld-ir-v1";
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct SourceSpan {
     pub start_line: usize,
     pub start_column: usize,
@@ -17,6 +20,32 @@ pub(crate) struct SyntaxSymbol {
     pub correspondence_key: String,
     pub kind: String,
     pub name: String,
+    pub span: SourceSpan,
+    pub shape: String,
+    pub visibility: String,
+}
+
+impl SyntaxSymbol {
+    pub(crate) fn legacy_definition(&self) -> bool {
+        matches!(
+            self.kind.as_str(),
+            "function_item"
+                | "struct_item"
+                | "enum_item"
+                | "trait_item"
+                | "type_item"
+                | "const_item"
+        )
+    }
+}
+
+/// A written Rust construct, scoped to a declaration when possible.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SyntaxObservation {
+    pub kind: String,
+    pub owner: String,
+    pub value: String,
+    pub target: String,
     pub span: SourceSpan,
 }
 
@@ -53,6 +82,7 @@ pub(crate) struct ParsedFile {
     pub trait_evidence: Vec<SyntaxContract>,
     pub symbols: Vec<SyntaxSymbol>,
     pub references: Vec<SyntaxReference>,
+    pub observations: Vec<SyntaxObservation>,
     pub error_nodes: usize,
 }
 
@@ -90,56 +120,73 @@ pub(crate) fn parse_rust(
         .checkpoint()
         .map_err(|_| "Rust parsing cancelled".to_owned())?;
     let mut parsed = ParsedFile::default();
-    visit(
+    let mut walk = Walk {
         path,
-        source.as_bytes(),
+        source: source.as_bytes(),
+        cancellation,
+        started,
+        visited: 0,
+    };
+    visit(
+        &mut walk,
         tree.root_node(),
         &mut Vec::new(),
+        "",
+        0,
         &mut parsed,
     )?;
     Ok(parsed)
 }
 
+struct Walk<'a> {
+    path: &'a str,
+    source: &'a [u8],
+    cancellation: &'a crate::core::Cancellation,
+    started: std::time::Instant,
+    visited: usize,
+}
+
 fn visit(
-    path: &str,
-    source: &[u8],
+    walk: &mut Walk<'_>,
     node: Node<'_>,
     scope: &mut Vec<String>,
+    owner: &str,
+    depth: usize,
     parsed: &mut ParsedFile,
 ) -> Result<(), String> {
+    if depth == 256 {
+        return Err("Rust syntax exceeds the traversal depth limit".into());
+    }
+    walk.visited += 1;
+    if walk.visited.is_multiple_of(256) {
+        walk.cancellation.checkpoint()?;
+        if walk.started.elapsed() >= std::time::Duration::from_secs(2) {
+            return Err("Rust analysis reached its two-second limit".into());
+        }
+    }
+    let (path, source) = (walk.path, walk.source);
     if node.is_error() || node.is_missing() {
         parsed.error_nodes += 1;
     }
-    if matches!(
-        node.kind(),
-        "function_item" | "struct_item" | "enum_item" | "trait_item" | "type_item" | "const_item"
-    ) {
-        if let Some(name) = node.child_by_field_name("name") {
-            let name = text(source, name)?.to_owned();
-            parsed.definitions.insert(name.clone());
-            let correspondence_key =
-                format!("{path}:{}:{}:{}", scope.join("::"), node.kind(), name);
-            parsed.symbols.push(SyntaxSymbol {
-                stable_key: format!(
-                    "{correspondence_key}:{}:{}",
-                    node.start_position().row,
-                    node.start_position().column
-                ),
-                correspondence_key,
-                kind: node.kind().into(),
-                name,
-                span: span(node.start_position(), node.end_position()),
+    let declaration = rust_syntax::declaration(path, source, node, scope)?;
+    let owner = declaration
+        .as_ref()
+        .filter(|item| item.kind == "function_item")
+        .map_or(owner, |item| item.correspondence_key.as_str());
+    if let Some(symbol) = &declaration {
+        if symbol.legacy_definition() {
+            parsed.definitions.insert(symbol.name.clone());
+        }
+        #[cfg(feature = "server")]
+        if node.kind() == "trait_item" {
+            parsed.trait_evidence.push(SyntaxContract {
+                name: symbol.name.clone(),
+                span: symbol.span.clone(),
+                test_only: test_context(source, node),
             });
-            #[cfg(feature = "server")]
-            if node.kind() == "trait_item" {
-                parsed.trait_evidence.push(SyntaxContract {
-                    name: text(source, node.child_by_field_name("name").unwrap())?.to_owned(),
-                    span: span(node.start_position(), node.end_position()),
-                    test_only: test_context(source, node),
-                });
-            }
         }
     }
+    rust_syntax::observe(path, source, node, owner, parsed)?;
     if node.kind() == "call_expression" {
         if let Some(function) = node.child_by_field_name("function") {
             if let Some(name) = terminal_identifier(source, function)? {
@@ -163,10 +210,7 @@ fn visit(
         });
     }
     let scope_name = if node.kind() == "impl_item" {
-        node.child_by_field_name("type")
-            .map(|kind| text(source, kind).map(|name| format!("impl {name}")))
-            .transpose()?
-            .or_else(|| Some("impl unknown".into()))
+        declaration.as_ref().map(|item| item.name.clone())
     } else if matches!(node.kind(), "mod_item" | "trait_item" | "function_item") {
         node.child_by_field_name("name")
             .map(|name| text(source, name).map(str::to_owned))
@@ -179,10 +223,13 @@ fn visit(
     }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        visit(path, source, child, scope, parsed)?;
+        visit(walk, child, scope, owner, depth + 1, parsed)?;
     }
     if scope_name.is_some() {
         scope.pop();
+    }
+    if let Some(symbol) = declaration {
+        parsed.symbols.push(symbol);
     }
     Ok(())
 }
@@ -273,16 +320,48 @@ mod tests {
             &crate::core::Cancellation::default(),
         )
         .unwrap();
-        assert_eq!(parsed.symbols.len(), 2);
-        assert_ne!(parsed.symbols[0].stable_key, parsed.symbols[1].stable_key);
-        assert_ne!(
-            parsed.symbols[0].correspondence_key,
-            parsed.symbols[1].correspondence_key
+        assert_eq!(parsed.symbols.len(), 5);
+        assert_eq!(
+            parsed
+                .symbols
+                .iter()
+                .map(|symbol| (
+                    symbol.kind.as_str(),
+                    symbol.name.as_str(),
+                    symbol.span.start_line,
+                ))
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from([
+                ("use_declaration", "crate::client::send", 1),
+                ("mod_item", "a", 2),
+                ("mod_item", "b", 3),
+                ("function_item", "run", 2),
+                ("function_item", "run", 3),
+            ])
         );
+        let functions = parsed
+            .symbols
+            .iter()
+            .filter(|symbol| symbol.kind == "function_item")
+            .collect::<Vec<_>>();
+        assert_ne!(functions[0].stable_key, functions[1].stable_key);
+        assert_eq!(
+            functions
+                .iter()
+                .map(|symbol| symbol.correspondence_key.as_str())
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from([
+                "src/lib.rs:a:function_item:run",
+                "src/lib.rs:b:function_item:run",
+            ])
+        );
+        assert_eq!(parsed.definitions, BTreeSet::from(["run".into()]));
         assert_eq!(parsed.calls, BTreeSet::from(["send".into()]));
         assert_eq!(parsed.references.len(), 2);
-        assert_eq!(parsed.imports.len(), 1);
-        assert_eq!(parsed.symbols[0].span.start_line, 2);
+        assert_eq!(
+            parsed.imports,
+            BTreeSet::from(["use crate::client::send;".into()])
+        );
     }
 
     #[test]

@@ -1,0 +1,26 @@
+/* Shared by the live reviewer, static workspace, and repository onboarding. */
+:root {
+  color-scheme: dark;
+  --bg: #0d1411;
+  --panel: #17271e;
+  --lift: #2b4533;
+  --panel2: var(--lift);
+  --ink: #ecf0df;
+  --text: var(--ink);
+  --muted: #b4c3b5;
+  --line: #526d56;
+  --accent: #d3e0b6;
+  --blue: var(--accent);
+  --display: Baskerville, Georgia, serif;
+  --ui: 'Gill Sans', system-ui, sans-serif;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font: 15px/1.5 var(--ui);
+  background: var(--bg);
+  color: var(--ink);
+  accent-color: var(--accent);
+}
+h1, h2, h3 { font-family: var(--display); font-weight: 500; }
+code, pre, kbd, samp, .mono { font-family: var(--mono); }
+* { scrollbar-color: var(--line) var(--bg); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+::selection { background: var(--accent); color: var(--bg); }

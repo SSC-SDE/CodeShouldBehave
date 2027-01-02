@@ -2,6 +2,8 @@
 use crate::AnalysisResult;
 use serde::Serialize;
 use std::collections::BTreeSet;
+
+const ARTIFACT_LIMIT: usize = 16 * 1024 * 1024;
 #[derive(Serialize)]
 pub struct ReviewArtifact {
     pub artifact_version: &'static str,
@@ -105,12 +107,7 @@ impl ReviewArtifact {
             .map(|path| {
                 let before = architecture.before.iter().find(|node| &node.path == path);
                 let after = architecture.after.iter().find(|node| &node.path == path);
-                let status = match (before, after) {
-                    (None, _) => "added",
-                    (_, None) => "removed",
-                    (Some(b), Some(a)) if b.oid != a.oid => "modified",
-                    _ => "unchanged",
-                };
+                let status = architecture.node_status(before, after);
                 let file = review.files.iter().find(|file| &file.path == path);
                 let source_before = file
                     .filter(|_| before.is_some())
@@ -317,20 +314,170 @@ impl ReviewArtifact {
         if serde_json::to_vec(self)
             .map_err(|_| "Cannot encode bounded LLD artifact")?
             .len()
-            > 16 * 1024 * 1024
+            > ARTIFACT_LIMIT
         {
-            self.lld = None;
-            self.lld_status = "unavailable";
-            self.warnings.push("LLD syntax input exceeds the comparison artifact budget; ordinary scoped source/HLD review is retained and LLD is unavailable".into());
+            self.omit_lld();
         }
         Ok(())
     }
+
+    fn omit_lld(&mut self) {
+        self.lld = None;
+        self.lld_status = "unavailable";
+        self.warnings.push("LLD syntax input exceeds the comparison artifact budget; ordinary scoped source/HLD review is retained and LLD is unavailable".into());
+    }
+
+    /// Select the actual output profile before rendering HTML or a check draft.
+    /// If LLD is omitted, rebuild the findings, digest and optional story together.
+    pub fn prepare_output(
+        &mut self,
+        result: &AnalysisResult,
+        workspace: bool,
+    ) -> Result<Vec<u8>, String> {
+        self.prepare_bounded(result, workspace, ARTIFACT_LIMIT)
+    }
+
+    pub(crate) fn prepare_bounded(
+        &mut self,
+        result: &AnalysisResult,
+        workspace: bool,
+        limit: usize,
+    ) -> Result<Vec<u8>, String> {
+        loop {
+            let bytes = self.with_analysis(result)?.serialize_envelope(workspace)?;
+            if bytes.len() <= limit {
+                return Ok(bytes);
+            }
+            if self.lld.is_none() {
+                return Err("Review artifact exceeds 16 MiB".into());
+            }
+            self.omit_lld();
+        }
+    }
+    /// Additive private projection. The historical v1 writer and public allowlist
+    /// stay unchanged; absent comparison metadata in old artifacts is unknown.
+    pub fn to_json_with_analysis(&self, result: &AnalysisResult) -> Result<Vec<u8>, String> {
+        self.with_analysis(result)?.to_json()
+    }
+
+    /// Bind the display and the private writer to the same final design coverage.
+    pub fn with_analysis<'a>(
+        &'a self,
+        result: &'a AnalysisResult,
+    ) -> Result<FinalizedReview<'a>, String> {
+        if !result.canonical.matches(result)
+            || self.review_id != result.review_id.as_str()
+            || self.selected_baseline != result.selected_baseline.as_str()
+            || self.baseline != result.baseline.as_str()
+            || self.proposal != result.proposal.as_str()
+        {
+            return Err("Canonical input does not match the artifact comparison".into());
+        }
+        let mut canonical = std::borrow::Cow::Borrowed(&result.canonical);
+        if let Some(hld) = &self.hld {
+            hld.delta.append_canonical(
+                canonical.to_mut(),
+                result.scope(),
+                &hld.baseline,
+                &hld.proposal,
+            );
+        }
+        if let Some(lld) = &self.lld {
+            lld.append_canonical(canonical.to_mut(), result.scope());
+        }
+        if self.hld.is_some() || self.lld.is_some() {
+            canonical.to_mut().finalize_design();
+        }
+        Ok(FinalizedReview {
+            artifact: self,
+            analysis: result,
+            canonical,
+        })
+    }
+
     pub fn to_json(&self) -> Result<Vec<u8>, String> {
         let bytes = serde_json::to_vec(self).map_err(|_| "Cannot encode review artifact")?;
-        if bytes.len() > 16 * 1024 * 1024 {
+        if bytes.len() > ARTIFACT_LIMIT {
             return Err("Review artifact exceeds 16 MiB".into());
         }
         Ok(bytes)
+    }
+}
+
+/// One immutable comparison for private machine and human-readable output.
+pub struct FinalizedReview<'a> {
+    artifact: &'a ReviewArtifact,
+    analysis: &'a AnalysisResult,
+    canonical: std::borrow::Cow<'a, crate::findings::CanonicalReport>,
+}
+
+impl FinalizedReview<'_> {
+    pub fn render_html(&self) -> String {
+        crate::report::html_with_findings(
+            &self.analysis.review,
+            Some(&self.canonical),
+            self.analysis.scope().export_allowed,
+        )
+    }
+
+    pub fn render_markdown(&self) -> String {
+        crate::report::markdown_with_findings(&self.analysis.review, Some(&self.canonical))
+    }
+
+    pub fn to_json(&self) -> Result<Vec<u8>, String> {
+        self.encode(false)
+    }
+
+    /// Opt-in private envelope. Never serve these bytes as a public bundle.
+    pub fn workspace_json(&self) -> Result<Vec<u8>, String> {
+        self.encode(true)
+    }
+
+    pub fn architecture_check_draft(
+        &self,
+        target: &crate::CheckTarget<'_>,
+    ) -> Result<crate::ArchitectureCheckDraft, String> {
+        let mut draft = self.artifact.architecture_check_draft(target)?;
+        let story = crate::review_overview::Story::new(&self.analysis.review, &self.canonical);
+        draft.output.summary = format!("{}\n\n{}", story.check_summary(), draft.output.summary);
+        Ok(draft)
+    }
+
+    fn encode(&self, workspace: bool) -> Result<Vec<u8>, String> {
+        let bytes = self.serialize_envelope(workspace)?;
+        if bytes.len() > ARTIFACT_LIMIT {
+            return Err("Review artifact exceeds 16 MiB".into());
+        }
+        Ok(bytes)
+    }
+
+    fn serialize_envelope(&self, workspace: bool) -> Result<Vec<u8>, String> {
+        let workspace_story = if workspace {
+            Some(
+                crate::review_overview::Story::new(&self.analysis.review, &self.canonical)
+                    .workspace_value()?,
+            )
+        } else {
+            None
+        };
+        #[derive(Serialize)]
+        struct WithFindings<'a> {
+            #[serde(flatten)]
+            legacy: &'a ReviewArtifact,
+            comparison_mode: &'static str,
+            canonical: &'a crate::findings::CanonicalReport,
+            canonical_sha256: String,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            workspace_story: Option<serde_json::Value>,
+        }
+        serde_json::to_vec(&WithFindings {
+            legacy: self.artifact,
+            comparison_mode: self.analysis.comparison.as_str(),
+            canonical: &self.canonical,
+            canonical_sha256: self.canonical.sha256(),
+            workspace_story,
+        })
+        .map_err(|_| "Cannot encode canonical review artifact".into())
     }
 }
 

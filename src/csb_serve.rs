@@ -1,29 +1,35 @@
 //! Minimal read-only HTTP server for a generated review site. It binds to
-//! loopback by default, serves only files inside the selected directory and
-//! never invokes a network or a reviewed program.
+//! loopback by default and serves only hash-checked inventory members.
+//! It is not an authenticated host or a public artifact exporter.
 
-use std::fs;
-use std::io::{BufRead, BufReader, Write};
-use std::net::{TcpListener, TcpStream};
+use crate::csb_site::Inventory;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{IpAddr, TcpListener};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 const MAX_REQUEST_LINE: usize = 8192;
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub fn serve(directory: &Path, host: &str, port: u16, open: bool) -> Result<(), String> {
-    if !directory.is_dir() {
-        return Err(format!("{} is not a directory", directory.display()));
-    }
-    if !directory.join("index.html").is_file() && !directory.join("index.json").is_file() {
-        return Err(format!(
-            "{} does not contain index.html or index.json; run `csb review` first",
-            directory.display()
-        ));
-    }
-    let root = directory
-        .canonicalize()
-        .map_err(|error| format!("Cannot read {}: {error}", directory.display()))?;
+    serve_with_receipt(directory, host, port, open, None)
+}
+
+pub fn serve_with_receipt(
+    directory: &Path,
+    host: &str,
+    port: u16,
+    open: bool,
+    receipt: Option<&str>,
+) -> Result<(), String> {
+    let site = Arc::new(Inventory::load(directory, receipt)?);
+    let host = if host.eq_ignore_ascii_case("localhost") {
+        IpAddr::from([127, 0, 0, 1])
+    } else {
+        host.parse::<IpAddr>()
+            .map_err(|_| "Use a numeric bind address or localhost")?
+    };
     let listener = TcpListener::bind((host, port))
         .map_err(|error| format!("Cannot bind {host}:{port}: {error}"))?;
     let address = listener
@@ -37,9 +43,18 @@ pub fn serve(directory: &Path, host: &str, port: u16, open: bool) -> Result<(), 
     }
     for stream in listener.incoming() {
         match stream {
-            Ok(stream) => {
-                let root = root.clone();
-                std::thread::spawn(move || handle(stream, &root));
+            Ok(mut stream) => {
+                if Arc::strong_count(&site) > 8 {
+                    continue;
+                }
+                let site = Arc::clone(&site);
+                std::thread::spawn(move || {
+                    let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
+                    let _ = stream.set_write_timeout(Some(READ_TIMEOUT));
+                    if let Ok(input) = stream.try_clone() {
+                        handle(input, &mut stream, &site, host);
+                    }
+                });
             }
             Err(error) => eprintln!("csb: connection failed: {error}"),
         }
@@ -47,13 +62,8 @@ pub fn serve(directory: &Path, host: &str, port: u16, open: bool) -> Result<(), 
     Ok(())
 }
 
-fn handle(mut stream: TcpStream, root: &Path) {
-    let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(READ_TIMEOUT));
-    let mut reader = BufReader::new(match stream.try_clone() {
-        Ok(clone) => clone,
-        Err(_) => return,
-    });
+fn handle(input: impl Read, stream: &mut impl Write, site: &Inventory, host: IpAddr) {
+    let mut reader = BufReader::new(input.take(32 * 1024));
     let mut line = String::new();
     if reader.read_line(&mut line).is_err() || line.len() > MAX_REQUEST_LINE {
         return;
@@ -61,96 +71,70 @@ fn handle(mut stream: TcpStream, root: &Path) {
     let mut parts = line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let target = parts.next().unwrap_or("");
+    let head = method == "HEAD";
     if !matches!(method, "GET" | "HEAD") {
-        respond(
-            &mut stream,
-            405,
-            "text/plain; charset=utf-8",
-            b"Method not allowed\n",
-            method == "HEAD",
-        );
+        respond(stream, 405, "text/plain", b"Method not allowed\n", false);
         return;
     }
-    // Drain headers so the response does not race a client write.
+    // Only the selected address or loopback, never an arbitrary DNS origin.
+    let mut host_seen = false;
     let mut header = String::new();
     loop {
         header.clear();
         match reader.read_line(&mut header) {
-            Ok(0) | Err(_) => break,
+            Ok(0) | Err(_) => return,
             Ok(_) if header == "\r\n" || header == "\n" => break,
             Ok(_) => {}
         }
-    }
-    let path = target.split(['?', '#']).next().unwrap_or("/");
-    let relative = match decode(path) {
-        Some(value) => value,
-        None => {
-            respond(
-                &mut stream,
-                400,
-                "text/plain; charset=utf-8",
-                b"Bad request\n",
-                method == "HEAD",
-            );
+        let Some((key, value)) = header.split_once(':') else {
             return;
+        };
+        if key.eq_ignore_ascii_case("Host") {
+            let value = value.trim();
+            let address = value
+                .parse::<std::net::SocketAddr>()
+                .map(|s| s.ip())
+                .or_else(|_| value.parse::<IpAddr>());
+            let local = value == "localhost"
+                || value
+                    .strip_prefix("localhost:")
+                    .is_some_and(|port| port.parse::<u16>().is_ok());
+            if host_seen || !(local || address.is_ok_and(|ip| ip.is_loopback() || ip == host)) {
+                respond(stream, 400, "text/plain", b"Invalid Host\n", head);
+                return;
+            }
+            host_seen = true;
         }
-    };
-    let relative = relative.trim_start_matches('/');
-    let relative = if relative.is_empty() {
-        "index.html"
-    } else {
-        relative
-    };
-    if relative
-        .split('/')
-        .any(|part| part.is_empty() || part == "." || part == ".." || part == ".git")
-    {
-        respond(
-            &mut stream,
-            404,
-            "text/plain; charset=utf-8",
-            b"Not found\n",
-            method == "HEAD",
-        );
+    }
+    if !host_seen {
         return;
     }
-    let candidate = root.join(relative);
-    let resolved = match candidate.canonicalize() {
-        Ok(path) if path.starts_with(root) && path.is_file() => path,
-        _ => {
-            respond(
-                &mut stream,
-                404,
-                "text/plain; charset=utf-8",
-                b"Not found\n",
-                method == "HEAD",
-            );
-            return;
-        }
+    let Some(path) = decode(target.split(['?', '#']).next().unwrap_or("")) else {
+        respond(stream, 400, "text/plain", b"Bad request\n", head);
+        return;
     };
-    let bytes = match fs::read(&resolved) {
-        Ok(bytes) => bytes,
-        Err(_) => {
-            respond(
-                &mut stream,
-                404,
-                "text/plain; charset=utf-8",
-                b"Not found\n",
-                method == "HEAD",
-            );
-            return;
-        }
+    let Some(name) = path.strip_prefix('/') else {
+        respond(stream, 404, "text/plain", b"Not found\n", head);
+        return;
     };
-    respond(
-        &mut stream,
-        200,
-        content_type(&resolved),
-        &bytes,
-        method == "HEAD",
-    );
+    // Resolve directory indexes only against the checked inventory.
+    let index;
+    let name = if name.is_empty() {
+        "index.html"
+    } else if name.ends_with('/') {
+        index = format!("{name}index.html");
+        &index
+    } else {
+        name
+    };
+    if let Some(bytes) = site.member(name) {
+        respond(stream, 200, content_type(Path::new(name)), &bytes, head);
+    } else {
+        respond(stream, 404, "text/plain", b"Not found\n", head);
+    }
 }
 
-fn respond(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8], head_only: bool) {
+fn respond(stream: &mut impl Write, status: u16, content_type: &str, body: &[u8], head_only: bool) {
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
@@ -159,7 +143,7 @@ fn respond(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8],
         _ => "Error",
     };
     let header = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nCross-Origin-Resource-Policy: same-origin\r\nReferrer-Policy: no-referrer\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n",
         body.len()
     );
     let _ = stream.write_all(header.as_bytes());
@@ -224,7 +208,7 @@ fn content_type(path: &Path) -> &'static str {
     }
 }
 
-pub fn open_browser(url: &str) {
+fn open_browser(url: &str) {
     #[cfg(target_os = "macos")]
     let (program, arguments) = ("open", vec![url]);
     #[cfg(target_os = "windows")]
@@ -237,6 +221,60 @@ pub fn open_browser(url: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn public_workspace_requires_receipt_and_rechecks_members() {
+        use crate::csb_site::sha256;
+        use serde_json::json;
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("csb-public-preview-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(root.join("workspace")).unwrap();
+        let files = [
+            ("index.html", "landing"),
+            ("index.json", "{}"),
+            ("workspace/index.html", "workspace"),
+        ];
+        let entries = files.map(|(path, body)| {
+            fs::write(root.join(path), body).unwrap();
+            json!({"path":path,"bytes":body.len(),"sha256":sha256(body.as_bytes())})
+        });
+        let data = json!({"schema_version":"csb-public-site-v1","files":entries,"observed_at":"2026-01-01T00:00:00Z"}).to_string();
+        fs::write(root.join("site-manifest.json"), &data).unwrap();
+        fs::write(root.join("private.json"), "not public").unwrap();
+        assert!(Inventory::load(&root, None).is_err());
+        assert!(Inventory::load(&root, Some(&"a".repeat(64))).is_err());
+        let site = Inventory::load(&root, Some(&sha256(data.as_bytes()))).unwrap();
+        let request = |method: &str, path: &str, host: &str| {
+            let mut out = Vec::new();
+            let input = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\n\r\n");
+            handle(
+                input.as_bytes(),
+                &mut out,
+                &site,
+                IpAddr::from([127, 0, 0, 1]),
+            );
+            String::from_utf8(out).unwrap()
+        };
+        let get = |path| request("GET", path, "127.0.0.1:8080");
+        assert!(get("/").ends_with("landing"));
+        let page = get("/workspace/?review=1");
+        assert!(page.ends_with("workspace") && !page.contains("Access-Control-Allow-Origin"));
+        assert!(get("/workspace").starts_with("HTTP/1.1 404"));
+        assert!(request("HEAD", "/index.json", "localhost").ends_with("\r\n\r\n"));
+        assert!(request("POST", "/", "localhost").starts_with("HTTP/1.1 405"));
+        assert!(request("GET", "/", "other.invalid").starts_with("HTTP/1.1 400"));
+        for path in [
+            "/private.json",
+            "/%2e%2e/index.html",
+            "/workspace/../index.html",
+        ] {
+            assert!(get(path).starts_with("HTTP/1.1 404"));
+        }
+        fs::write(root.join("index.html"), "changed").unwrap();
+        assert!(get("/").starts_with("HTTP/1.1 404"));
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn decodes_percent_paths_and_rejects_bad_escapes() {

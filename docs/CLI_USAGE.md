@@ -27,6 +27,28 @@ docker run --rm ghcr.io/ssc-sde/csb@sha256:a04f547c4e765174ab1142dfe48a46207b607
 For public same-repository PRs, use the [Checks-only Marketplace Action](https://github.com/SSC-SDE/CodeShouldBehave-Action#install).
 It provides a GitHub summary, not a hosted copy of your report.
 
+## Building from the development branch
+
+Use `cargo build --locked --bin csb` for local reviews. Add `--features server`
+for `--design auto` or `--design-context`. `explain` requires the `ai` feature.
+Neither optional feature is required for interactive reports.
+
+Select a standalone Git checkout, not a linked worktree or a subdirectory.
+The local report now includes `canonical.json`. The short Markdown summary
+omits source names and paths; keep the full report and its evidence private.
+`csb verify` also accepts earlier local v1 reports without canonical findings.
+
+Rust callers moving from the older source profile must pass current grants to
+`csb_site::emit` and unpack `(manifest, summary)`. For optional design data,
+use `csb_site::emit_with_design(directory, result, grants, design)`.
+
+`--context` includes the selected context in your private local report. Rust
+callers must explicitly grant `Graph`, `Source` and `Export` for the primary
+scope and every included context. If permissions narrow, analyze again with
+a narrower scope before exporting. Failed or partially failed analysis,
+missing patches, truncated findings and omissions from requested context mark
+the review incomplete (exit `1`), even when source indexing succeeded.
+
 ## Legacy source profile
 
 The remaining reference describes the older source tree and v0.6.0 container.

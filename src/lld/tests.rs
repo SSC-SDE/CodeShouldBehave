@@ -13,6 +13,99 @@ use std::{
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
 #[test]
+fn finalized_budget_counts_the_story_and_rebuilds_coverage_after_omitting_lld() {
+    use crate::{Action, ComparisonMode, Grant, PrincipalId, ReviewArtifact, ReviewRequest};
+
+    let fixture = Fixture::new();
+    fixture.write("src/lib.rs", "pub fn value() -> i32 { 1 }\n");
+    let base = fixture.commit();
+    fixture.write("src/lib.rs", "pub fn value() -> i32 { 2 }\n");
+    let head = fixture.commit();
+    let principal = PrincipalId::new("reviewer").unwrap();
+    let grant = Grant {
+        principal: principal.clone(),
+        repository: fixture.scope.primary_repository.clone(),
+        actions: BTreeSet::from([Action::Index, Action::Source, Action::Graph]),
+        paths: PathScope::all(),
+    };
+    let request = ReviewRequest {
+        repository: fixture.root.clone(),
+        baseline: base.as_str().into(),
+        proposal: head.as_str().into(),
+        comparison: ComparisonMode::Exact,
+        principal,
+        scope: fixture.scope.clone(),
+        current_grants: vec![grant],
+        context_manifest: None,
+        cache_dir: fixture.root.join("cache"),
+    };
+    let analysis = crate::analyze_review(&request, &Cancellation::default()).unwrap();
+    for workspace in [false, true] {
+        let (before, baseline) = fixture.snapshot(&base);
+        let (after, proposal) = fixture.snapshot(&head);
+        let mut artifact = ReviewArtifact::from_analysis(&analysis);
+        artifact.hld = Some(crate::review_artifact::ArtifactHld {
+            authority: "confirmed".into(),
+            delta: crate::design::compare_hld(&before, &after).unwrap(),
+            baseline: before,
+            proposal: after,
+            sources: vec![],
+            source_gaps: vec![],
+        });
+        artifact.lld = Some(LldReview {
+            delta: compare_lld(&baseline.catalog, &proposal.catalog),
+            baseline,
+            proposal,
+        });
+        artifact.lld_status = "change_detected";
+        let full = artifact.prepare_output(&analysis, workspace).unwrap();
+        let limit = full.len();
+        assert_eq!(
+            artifact
+                .prepare_bounded(&analysis, workspace, limit)
+                .unwrap(),
+            full
+        );
+        assert!(artifact.lld.is_some());
+        assert!(artifact.to_json().unwrap().len() < limit);
+        if workspace {
+            assert!(artifact.to_json_with_analysis(&analysis).unwrap().len() < limit);
+        }
+        let bytes = artifact
+            .prepare_bounded(&analysis, workspace, limit - 1)
+            .unwrap();
+        let output: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(bytes.len() < limit);
+        assert!(output.get("lld").is_none() && output["hld"].is_object());
+        assert_eq!(output["lld_status"], "unavailable");
+        assert!(output["warnings"].to_string().contains("artifact budget"));
+        assert!(
+            output["canonical"]["design_coverage"]
+                .get("lld_before")
+                .is_none()
+        );
+        let digest = output["canonical_sha256"].as_str().unwrap();
+        assert!(
+            artifact
+                .with_analysis(&analysis)
+                .unwrap()
+                .render_html()
+                .contains(digest)
+        );
+        if workspace {
+            assert_eq!(output["workspace_story"]["canonical_sha256"], digest);
+        } else {
+            assert!(output.get("workspace_story").is_none());
+        }
+        assert!(
+            artifact
+                .prepare_bounded(&analysis, workspace, bytes.len() - 1)
+                .is_err()
+        );
+    }
+}
+
+#[test]
 fn retained_source_with_recomputed_checksum_cannot_be_labeled_as_an_old_git_blob() {
     let fixture = Fixture::new();
     fixture.write("src/lib.rs", "fn guard(n:i32)->i32 { n + 1 }\n");

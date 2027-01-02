@@ -4,11 +4,16 @@ const assert = require('node:assert/strict');
 const { readFileSync } = require('node:fs');
 const vm = require('node:vm');
 
-function harness(architecture, reviewFiles = []) {
+function harness(architecture, reviewFiles = [], findingId) {
   class Element {
     constructor(value = '') { this.value = value; this.handlers = {}; this.children = []; this.dataset = {}; this.attributes = {}; this.classes = new Set(); this.classList = {toggle: (name, on) => on ? this.classes.add(name) : this.classes.delete(name), contains: name => this.classes.has(name)}; }
-    addEventListener(name, callback) { this.handlers[name] = callback; }
-    click() { this.handlers.click?.(); }
+    addEventListener(name, callback) {
+      const previous = this.handlers[name];
+      this.handlers[name] = previous ? event => { previous(event); callback(event); } : callback;
+    }
+    showModal() { this.open = true; }
+    close() { this.open = false; }
+    click() { this.handlers.click?.({preventDefault() {}}); }
     getAttribute(key) { return this.attributes[key]; }
     querySelector(selector) { return this.parts?.[selector]; }
     focus() {}
@@ -19,6 +24,11 @@ function harness(architecture, reviewFiles = []) {
   }
   const elements = new Map();
   const get = selector => {
+    if (selector.startsWith('#finding-') && selector.length === 73) {
+      return get('#finding-page').children.find(child => '#' + child.id === selector);
+    }
+    const source = selector.match(/^\.source-panel\[data-panel="(\d+)"\] \[data-(before|after)-line="(\d+)"\]$/);
+    if (source) return get('#patch-page-' + source[1]).children.find(row => Number(row.dataset[source[2] + 'Line']) === Number(source[3]));
     if (!elements.has(selector)) elements.set(selector, new Element());
     return elements.get(selector);
   };
@@ -28,10 +38,17 @@ function harness(architecture, reviewFiles = []) {
     button.parts = {'.file-path':label, '.reviewed-mark':new Element()};
     return button;
   });
-  const tabs = reviewFiles.length ? ['source', 'architecture', 'charts', 'flow', 'context', 'summary'].map(view => {
+  const tabs = reviewFiles.length ? [...(findingId ? ['overview'] : []), 'source', 'architecture', 'charts', 'flow', 'context', 'summary'].map(view => {
     const tab = get('#tab-' + view); tab.dataset.view = view; return tab;
   }) : [];
   const panels = reviewFiles.map((_, i) => { const panel = new Element(); panel.dataset.panel = String(i); return panel; });
+  const findingLink = new Element();
+  findingLink.setAttribute('href', '#finding-' + findingId);
+  if (findingId) {
+    const pins = [['before','src/b.rs',[8,1,8,4],'run','a'.repeat(40),'b'.repeat(40),'Rust',1]];
+    get('#review-findings').textContent = JSON.stringify([[findingId,'VERIFIED','Branch changed','','run','Static only',pins,'src/b.rs','branch_or_loop_syntax_changed']]);
+    get('#patch-1').value = '@@ -8 +8 @@\n-old\n+new\n';
+  }
   if (reviewFiles.length) get('#observation-data').value = JSON.stringify({repository:'test', baseline:'a'.repeat(40), proposal:'b'.repeat(40),files:reviewFiles,warnings:[]});
   for (const key of ['identity','scope','coverage']) get('#check-' + key).value = 'unknown';
   const windowHandlers = {}, location = {hash:''};
@@ -50,12 +67,13 @@ function harness(architecture, reviewFiles = []) {
   chart.children = [trigger, preview, hint];
   chart.querySelector = selector => ({'.chart-trigger':trigger, '.chart-preview':preview, '.chart-hint':hint})[selector];
   const sandbox = {
-    document: { querySelector: get, querySelectorAll: selector => selector === '[data-file]' ? files : selector === '[data-view]' ? tabs : selector === '[data-panel]' ? panels : selector === '[data-context]' ? choices : selector === '[data-chart-node]' ? [chart] : [], createElement: () => new Element() },
+    document: { body: get('body'), querySelector: get, querySelectorAll: selector => selector === '[data-file]' ? files : selector === '[data-view]' ? tabs : selector === '[data-panel]' ? panels : selector === '[data-context]' ? choices : selector === '[data-chart-node]' ? [chart] : selector === '[data-finding-link]' && findingId ? [findingLink] : [], createElement: () => new Element() },
     URLSearchParams, Blob, URL: { createObjectURL(blob) { download = blob; return 'blob:test'; }, revokeObjectURL() {} }, setTimeout() {},
     window: {location, history: {pushState(_, __, hash) { location.hash = hash; }}, addEventListener(name, fn) { windowHandlers[name] = fn; }}, requestAnimationFrame() {},
   };
-  vm.runInNewContext(readFileSync(require('node:path').join(__dirname, '../src/ui.js'), 'utf8'), sandbox);
-  return { get, files, panels, location, windowHandlers, choices, chart, trigger, preview, text: () => download.text() };
+  const scripts = findingId ? ['review-carousel.js', 'review-sequence.js', 'review-detail.js', 'ui.js'] : ['ui.js'];
+  vm.runInNewContext(scripts.map(file => readFileSync(require('node:path').join(__dirname, '../src', file), 'utf8')).join('\n'), sandbox);
+  return { get, files, panels, location, windowHandlers, choices, chart, trigger, preview, findingLink, text: () => download.text() };
 }
 
 test('deselected evidence is absent from both Markdown and saved scope', async () => {
@@ -85,6 +103,22 @@ test('architecture drill-down shows baseline/proposal and filters removed/added 
   h.get('#arch-root').click();assert.equal(h.get('#arch-boxes').children.length,1);
 });
 
+test('unknown architecture is neither a confirmed change nor a proposal observation', () => {
+  const h = harness({
+    nodes:[{path:'a.rs',status:'unknown',beforePresent:true,afterPresent:false,
+      sourceBefore:null,sourceAfter:null,definitionsBefore:[],definitionsAfter:[],callsBefore:[],callsAfter:[]}],
+    edges:[{from:'a.rs',to:'b.rs',name:'run',status:'unknown'}],
+  });
+  const box = h.get('#arch-boxes').children[0];
+  assert.match(box.children[2].textContent, /0 changed/);
+  assert.match(box.children[3].textContent, /Unknown/);
+  assert.match(h.get('#arch-routes').children[0].textContent, /Unknown/);
+  h.get('#arch-mode').value='after'; h.get('#arch-mode').handlers.change();
+  assert.equal(h.get('#arch-boxes').children.length, 0);
+  h.get('#arch-mode').value='before'; h.get('#arch-mode').handlers.change();
+  assert.equal(h.get('#arch-boxes').children[0].dataset.path, 'a.rs');
+});
+
 test('review command builder maps local PR refs and quotes shell-sensitive paths', () => {
   const h=harness({nodes:[],edges:[]});
   for (const [key,value] of Object.entries({'arch-repo':"/code/it's $(private)",'arch-cache':'/cache','arch-base':'abc123','arch-head':'42','arch-base-kind':'ref','arch-head-kind':'pr'})) h.get('#'+key).value=value;
@@ -93,6 +127,97 @@ test('review command builder maps local PR refs and quotes shell-sensitive paths
   assert.ok(command.includes("--repo '/code/it'\\''s $(private)'"));
   assert.ok(command.includes("--head 'refs/remotes/origin/pr/42'"));
   assert.ok(!command.includes('--merge-base'));
+  h.get('#arch-comparison').value = 'merge-base';
+  h.get('#arch-json').checked = true;
+  h.get('#arch-command-build').click();
+  assert.match(h.get('#arch-commands').textContent, / --merge-base --artifact architecture-review\.json/);
+});
+
+test('canonical review starts on architecture and navigates pinned evidence to the right side', () => {
+  const id = 'a'.repeat(64);
+  const h = harness(undefined, ['src/a.rs', 'src/b.rs'], id);
+  assert.equal(h.get('#view-overview').hidden, false);
+  assert.equal(h.get('#view-source').hidden, true);
+  h.findingLink.click();
+  assert.equal(h.get('#evidence-drawer').open, true);
+  assert.equal(h.get('#finding-' + id).open, true);
+  const list = h.get('#finding-' + id).children.at(-1);
+  list.children[0].children.at(-1).click();
+  const row = h.get('.source-panel[data-panel="1"] [data-before-line="8"]');
+  assert.equal(h.get('#evidence-drawer').open, false);
+  assert.equal(row.textContent, '-old\n');
+  assert.equal(row.attributes.tabindex, '-1');
+  assert.equal(h.get('body').classList.contains('review-focus'), false);
+  assert.equal(h.get('#active-file').textContent, 'src/b.rs');
+  assert.equal(h.get('#view-source').hidden, false);
+  h.location.hash = '#finding-' + id;
+  h.windowHandlers.hashchange();
+  assert.equal(h.get('#view-overview').hidden, false);
+});
+
+test('change carousel wraps, ignores vertical swipes and supports keyboard navigation', () => {
+  const slides = [{hidden:false}, {hidden:true}, {hidden:true}];
+  const handlers = {}, position = {};
+  const root = {
+    querySelector: () => position,
+    querySelectorAll: selector => selector === '.change-slide' ? slides : [],
+    addEventListener: (name, handler) => { handlers[name] = handler; },
+  };
+  vm.runInNewContext(readFileSync(require('node:path').join(__dirname, '../src/review-carousel.js'), 'utf8'),
+    {document: {querySelectorAll: () => [root]}});
+  handlers.keydown({key:'ArrowLeft', preventDefault() {}});
+  assert.deepEqual(slides.map(s => s.hidden), [true,true,false]);
+  const swipe = (x,y) => {
+    handlers.touchstart({touches:[{clientX:100, clientY:100}]});
+    handlers.touchend({changedTouches:[{clientX:x, clientY:y}]});
+  };
+  swipe(45, 230);
+  assert.equal(position.textContent, '3 of 3');
+  swipe(10, 110);
+  assert.equal(position.textContent, '1 of 3');
+  assert.deepEqual(slides.map(s => s.hidden), [false,true,true]);
+});
+
+test('large review jumps to off-page evidence and source without mounting every row', () => {
+  const id = 'f'.repeat(64);
+  const h = harness(undefined, ['src/a.rs', 'src/b.rs'], id);
+  const entries = Array.from({length:45}, (_, i) => [
+    i === 44 ? id : i.toString(16).padStart(64,'0'), 'VERIFIED', 'Return changed', '', `run${i}`, 'Static only',
+    [['after','src/b.rs',[850,1,850,9],'run','a'.repeat(40),'b'.repeat(40),'Rust',1]],
+    i === 44 ? 'src/b.rs' : 'src/a.rs', 'return_syntax_changed'
+  ]);
+  h.get('#review-findings').textContent = JSON.stringify(entries);
+  h.get('#patch-1').value = '@@ -0,0 +1,900 @@\n' + Array.from({length:900}, (_, i) => `+line ${i+1}\n`).join('');
+  assert.equal(h.get('#finding-page').children.length, 0);
+  assert.equal(h.get('#patch-page-1').children.length, 0);
+  h.findingLink.click();
+  assert.equal(h.get('#finding-range').textContent, '41–45 of 45');
+  const panel = h.get('#finding-' + id);
+  assert.equal(panel.open, true);
+  const list = panel.children.at(-1);
+  list.children.at(-1).children.at(-1).click();
+  const row = h.get('.source-panel[data-panel="1"] [data-after-line="850"]');
+  assert.equal(row.textContent, '+line 850\n');
+  assert.equal(row.attributes.tabindex, '-1');
+  assert.ok(h.get('#patch-page-1').children.length <= 400);
+  h.get('#tab-overview').click();
+  h.get('#finding-prev').click();
+  assert.equal(h.get('#finding-range').textContent, '21–40 of 45');
+  h.get('#finding-search').value = 'run44';
+  h.get('#finding-search').handlers.input();
+  assert.equal(h.get('#finding-range').textContent, '1–1 of 1');
+  assert.equal(h.get('#finding-page').children[0].id, 'finding-' + id);
+  h.get('#finding-area').value = 'src/a.rs';
+  h.get('#finding-area').handlers.change();
+  assert.equal(h.get('#finding-range').textContent, 'No matching evidence');
+  h.get('#finding-search').value = '';
+  h.get('#finding-search').handlers.input();
+  assert.equal(h.get('#finding-range').textContent, '1–20 of 44');
+  h.get('#finding-class').value = 'UNKNOWN';
+  h.get('#finding-class').handlers.change();
+  assert.equal(h.get('#finding-range').textContent, 'No matching evidence');
+  h.findingLink.click();
+  assert.equal(h.get('#finding-range').textContent, '41–45 of 45');
 });
 
 test('flowchart previews support hover, focus, pinning and Escape dismissal', () => {
@@ -188,16 +313,4 @@ test('context navigation cannot accidentally mark the previous changed file revi
   h.get('#next-file').click();
   assert.equal(h.get('#active-file').textContent,'src/a.rs');
   assert.equal(h.get('#source-unavailable').hidden,true);
-});
-
-test('standalone reviews use the approved dark terminal workspace theme', () => {
-  const path = require('node:path');
-  const report = readFileSync(path.join(__dirname, '../src/report.rs'), 'utf8');
-  const theme = readFileSync(path.join(__dirname, '../src/report-dark.css'), 'utf8');
-  assert.match(report, /include_str!\("report-dark\.css"\)/);
-  assert.match(report, /CodeShouldBehave<span class='beta'>LOCAL/);
-  assert.match(theme, /color-scheme:dark/);
-  assert.match(theme, /font:15px\/1\.5 ui-monospace/);
-  assert.match(theme, /\.file-button\.selected\{background:#17243a/);
-  assert.match(theme, /\.diff-add\{background:#102a22\}/);
 });

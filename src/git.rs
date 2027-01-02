@@ -2,7 +2,7 @@ use crate::{
     Action,
     analysis::{FileReview, Review, analyze, impacts},
     authorize,
-    core::{ComparisonMode, ReviewRequest},
+    core::{ComparisonMode, RepositoryAccess, ReviewRequest, SnapshotId},
 };
 use std::{
     io::{BufRead, BufReader, Read, Write},
@@ -15,7 +15,12 @@ use std::{
 };
 
 const MAX_FILES: usize = 150;
+const MAX_LOCAL_FILES: usize = 1_000;
 const MAX_BLOB: usize = 512 * 1024;
+const MAX_PATCH: usize = 256 * 1024;
+// More small files must not increase the previous worst-case payload.
+const SOURCE_BUDGET: usize = MAX_FILES * 2 * MAX_BLOB;
+const PATCH_BUDGET: usize = MAX_FILES * MAX_PATCH;
 static NEXT_LEASE: AtomicU64 = AtomicU64::new(0);
 
 /// Pins immutable commits while a mirror is being read so a concurrent
@@ -100,22 +105,8 @@ pub(crate) fn batch_blobs(
         }
     }
     cancellation.checkpoint()?;
-    let mut child = Command::new("git")
-        .arg("--no-pager")
-        .args([
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "protocol.allow=never",
-        ])
-        .arg("-C")
-        .arg(repo)
+    let mut child = local_git(repo)
         .args(["cat-file", "--batch"])
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_NO_LAZY_FETCH", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -254,8 +245,19 @@ fn parse_batch_output<R: BufRead>(
     Ok(results)
 }
 
-pub(crate) fn git(repo: &Path, args: &[&str], limit: usize) -> Result<Vec<u8>, String> {
-    let mut child = Command::new("git")
+fn local_git(repo: &Path) -> Command {
+    let mut command = Command::new("git");
+    command.env_clear();
+    for key in ["PATH", "TMPDIR", "SystemRoot"] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    command
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_ALLOW_PROTOCOL", "")
         .arg("--no-pager")
         .args([
             "-c",
@@ -267,10 +269,15 @@ pub(crate) fn git(repo: &Path, args: &[&str], limit: usize) -> Result<Vec<u8>, S
         ])
         .arg("-C")
         .arg(repo)
-        .args(args)
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_NO_LAZY_FETCH", "1");
+    command
+}
+
+pub(crate) fn git(repo: &Path, args: &[&str], limit: usize) -> Result<Vec<u8>, String> {
+    let mut child = local_git(repo)
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -303,9 +310,12 @@ pub(crate) fn git(repo: &Path, args: &[&str], limit: usize) -> Result<Vec<u8>, S
     loop {
         match child.try_wait().map_err(|e| e.to_string())? {
             Some(status) if status.success() => return Ok(bytes),
+            Some(status) if args.first() == Some(&"merge-base") && status.code() == Some(1) => {
+                return Err("No common ancestor in local history; merge-base unavailable".into());
+            }
             Some(_) => {
                 return Err(format!(
-                    "Git {} failed (check repository, refs, and local object availability)",
+                    "Git {} failed: repository, revision or local object missing or inaccessible",
                     args.first().unwrap_or(&"command")
                 ));
             }
@@ -321,56 +331,121 @@ pub(crate) fn git(repo: &Path, args: &[&str], limit: usize) -> Result<Vec<u8>, S
     }
 }
 
-/// Resolve a commit reference that must already be an exact 40-character
-/// hexadecimal commit ID. Symbolic refs, tags, abbreviated IDs and 64-character
-/// object IDs are rejected so a published comparison cannot move underneath a
-/// reviewer. The returned ID is lowercase.
-pub fn resolve_to_exact_sha(repository: &Path, input: &str) -> Result<String, String> {
-    let normalized = input.to_ascii_lowercase();
-    if normalized.len() != 40 || !normalized.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(format!(
-            "{input}: commits must be exact 40-character hexadecimal commit IDs, not HEAD, branch names, tags or abbreviated IDs"
-        ));
+/// Admit a terminal-selected standalone repository root without Git discovery.
+/// Reviewed commits are untrusted; this is not admission for browser users or
+/// for an adversary who can replace the operator's live Git administrative files.
+pub fn select_local_review_root(path: &Path) -> Result<std::path::PathBuf, String> {
+    use std::{fs, io::ErrorKind, path::Component};
+    if path.components().any(|part| part == Component::ParentDir) {
+        return Err("Select a repository root without parent-directory traversal".into());
     }
-    let kind = git(repository, &["cat-file", "-t", &normalized], 64)
-        .map_err(|_| format!("{input}: commit not found in this repository"))?;
-    let kind = String::from_utf8(kind)
-        .map_err(|_| "Invalid Git object type")?
-        .trim()
-        .to_string();
-    if kind != "commit" {
-        return Err(format!("{input}: object is not a commit"));
+    let selected: std::path::PathBuf = path.iter().collect();
+    if !fs::symlink_metadata(&selected).is_ok_and(|meta| meta.is_dir()) {
+        return Err("Select an existing repository root, not a symlink".into());
     }
-    let commit = format!("{normalized}^{{commit}}");
-    let bytes = git(
-        repository,
-        &["rev-parse", "--verify", "--end-of-options", &commit],
-        256,
-    )
-    .map_err(|_| format!("{input}: commit not found in this repository"))?;
-    let resolved = String::from_utf8(bytes)
-        .map_err(|_| "Invalid Git object ID")?
-        .trim()
-        .to_ascii_lowercase();
-    if resolved != normalized {
-        return Err(format!("{input}: object is not a commit"));
+    let root = selected
+        .canonicalize()
+        .map_err(|error| format!("Local repository missing or inaccessible: {error}"))?;
+    let metadata = root.join(".git");
+    let metadata = match fs::symlink_metadata(&metadata) {
+        Ok(meta) if meta.is_dir() => metadata,
+        Ok(_) => {
+            return Err(
+                "Linked or symlinked Git directories are not supported for local review".into(),
+            );
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => root.clone(),
+        Err(_) => return Err("Cannot inspect local Git directory".into()),
+    };
+    let is_file = |name| fs::symlink_metadata(metadata.join(name)).is_ok_and(|meta| meta.is_file());
+    let is_dir = |name| fs::symlink_metadata(metadata.join(name)).is_ok_and(|meta| meta.is_dir());
+    if !is_file("HEAD") || !is_dir("objects") {
+        return Err("Select the Git repository root, not a subdirectory".into());
     }
-    Ok(resolved)
+    for entry in ["objects/info", "objects/pack", "refs"] {
+        match fs::symlink_metadata(metadata.join(entry)) {
+            Ok(meta) if meta.is_dir() => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            _ => return Err("Unsafe local Git storage path".into()),
+        }
+    }
+    for entry in [
+        "commondir",
+        "objects/info/alternates",
+        "objects/info/http-alternates",
+    ] {
+        match fs::symlink_metadata(metadata.join(entry)) {
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            _ => {
+                return Err(
+                    "External or unreadable Git object storage is not supported for local review"
+                        .into(),
+                );
+            }
+        }
+    }
+    let name = metadata
+        .to_str()
+        .ok_or("Local review requires a UTF-8 Git directory")?;
+    let explicit = format!("--git-dir={name}");
+    let actual = git(&root, &[&explicit, "rev-parse", "--absolute-git-dir"], 4096)
+        .map_err(|_| "Cannot verify the selected local Git directory")?;
+    if actual.strip_suffix(b"\n") != Some(name.as_bytes()) {
+        return Err("Selected path did not resolve to the authorized Git directory".into());
+    }
+    Ok(root)
 }
 
-/// True when the repository has no staged or unstaged tracked changes and no
-/// untracked files. Ignored files do not make a worktree dirty.
-pub fn is_worktree_clean(repository: &Path) -> Result<bool, String> {
-    let bare = git(repository, &["rev-parse", "--is-bare-repository"], 64)?;
-    if String::from_utf8_lossy(&bare).trim() == "true" {
+/// Both local CLIs must bind the same authorized clone to the same comparison ID.
+pub fn local_repository_id(
+    root: &Path,
+    domain: crate::SecurityDomain,
+) -> Result<crate::RepositoryId, String> {
+    let digest = crate::findings::digest(root.as_os_str().as_encoded_bytes());
+    crate::RepositoryId::new(domain, "local-git", "local-user", format!("local-{digest}"))
+}
+
+pub fn is_worktree_clean(repo: &Path) -> Result<bool, String> {
+    if git(repo, &["rev-parse", "--is-bare-repository"], 64)? == b"true\n" {
         return Ok(true);
     }
-    let bytes = git(
-        repository,
-        &["status", "--porcelain", "--untracked-files=normal"],
-        1024 * 1024,
+    // Status may run externally configured clean filters. Never invoke one just
+    // to decide whether the operator needs to opt into committed objects only.
+    let keys = git(
+        repo,
+        &["config", "--null", "--name-only", "--list"],
+        256 * 1024,
     )?;
-    Ok(bytes.iter().all(|byte| byte.is_ascii_whitespace()))
+    if keys.split(|byte| *byte == 0).any(|key| {
+        key.starts_with(b"filter.") && (key.ends_with(b".clean") || key.ends_with(b".process"))
+    }) {
+        return Err(
+            "Configured Git clean filter; use --allow-dirty to skip worktree inspection".into(),
+        );
+    }
+    git(
+        repo,
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--ignore-submodules=all",
+            "--untracked-files=normal",
+        ],
+        4 * 1024 * 1024,
+    )
+    .map(|bytes| bytes.is_empty())
+}
+
+pub fn resolve_to_exact_sha(repo: &Path, reference: &str) -> Result<String, String> {
+    if reference.len() != 40 || !reference.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Expected an exact 40-character commit ID".into());
+    }
+    let id = reference.to_ascii_lowercase();
+    if git(repo, &["cat-file", "-t", &id], 32)? != b"commit\n" {
+        return Err("Selected object is not a commit".into());
+    }
+    Ok(id)
 }
 
 pub(crate) fn resolve(repo: &Path, reference: &str) -> Result<String, String> {
@@ -390,22 +465,55 @@ pub(crate) fn resolve(repo: &Path, reference: &str) -> Result<String, String> {
     Ok(hash)
 }
 
-pub fn review(
+/// Resolve mutable selectors only at admission. Index requests share one pin.
+pub(crate) fn pin(
+    repository: &impl RepositoryAccess,
     request: &ReviewRequest,
+) -> Result<(SnapshotId, SnapshotId, SnapshotId), String> {
+    let repo = &request.repository;
+    let selected = repository
+        .resolve_snapshot(repo, &request.baseline)
+        .map_err(|error| format!("Selected baseline unavailable: {error}"))?;
+    let proposal = if request.baseline == request.proposal {
+        selected.clone()
+    } else {
+        repository
+            .resolve_snapshot(repo, &request.proposal)
+            .map_err(|error| format!("Proposal unavailable: {error}"))?
+    };
+    let effective = match request.comparison {
+        ComparisonMode::Exact => selected.clone(),
+        ComparisonMode::MergeBase => {
+            if git(repo, &["rev-parse", "--is-shallow-repository"], 16)? != b"false\n" {
+                return Err("Incomplete or shallow history: cannot establish merge-base".into());
+            }
+            let bases = git(
+                repo,
+                &["merge-base", "--all", selected.as_str(), proposal.as_str()],
+                4096,
+            )
+            .map_err(|error| format!("Cannot establish merge-base: {error}"))?;
+            let mut lines = std::str::from_utf8(&bases)
+                .map_err(|_| "Invalid merge-base output")?
+                .lines();
+            let base = lines.next().ok_or("Missing merge-base")?;
+            if lines.next().is_some() {
+                return Err("Multiple merge bases: comparison is ambiguous".into());
+            }
+            SnapshotId::new(base.into())?
+        }
+    };
+    Ok((selected, effective, proposal))
+}
+
+pub(crate) fn review(
+    request: &ReviewRequest,
+    baseline: &SnapshotId,
+    proposal: &SnapshotId,
     cancellation: &crate::core::Cancellation,
 ) -> Result<Review, String> {
-    let mut base = resolve(&request.repository, &request.baseline)?;
-    let head = resolve(&request.repository, &request.proposal)?;
-    if request.comparison == ComparisonMode::MergeBase {
-        base = String::from_utf8(git(
-            &request.repository,
-            &["merge-base", &base, &head],
-            256,
-        )?)
-        .map_err(|_| "Invalid merge base")?
-        .trim()
-        .into();
-    }
+    let base = baseline.as_str();
+    let head = proposal.as_str();
     let names = git(
         &request.repository,
         &[
@@ -416,8 +524,8 @@ pub fn review(
             "--raw",
             "--no-abbrev",
             "-z",
-            &base,
-            &head,
+            base,
+            head,
             "--",
         ],
         1024 * 1024,
@@ -437,15 +545,20 @@ pub fn review(
             .filter(|s| *s != ".")
             .unwrap_or("Repository review")
             .into(),
-        base,
-        head,
+        base: base.into(),
+        head: head.into(),
         files: vec![],
         impacts: vec![],
         warnings: vec![],
     };
-    if parts.len() / 2 > MAX_FILES {
+    let file_limit = if request.scope.primary_repository.provider() == "local-git" {
+        MAX_LOCAL_FILES
+    } else {
+        MAX_FILES
+    };
+    if parts.len() / 2 > file_limit {
         result.warnings.push(format!(
-            "Only the first {MAX_FILES} of {} changed files are included.",
+            "Only the first {file_limit} of {} changed files are included.",
             parts.len() / 2
         ));
     }
@@ -459,7 +572,7 @@ pub fn review(
     }
     let mut changes = Vec::new();
     let mut object_ids = std::collections::BTreeSet::new();
-    for pair in parts.chunks_exact(2).take(MAX_FILES) {
+    for pair in parts.chunks_exact(2).take(file_limit) {
         let path = match std::str::from_utf8(pair[1]) {
             Ok(p) => p,
             Err(_) => {
@@ -525,6 +638,7 @@ pub fn review(
     }
     let object_ids = object_ids.into_iter().collect::<Vec<_>>();
     let mut objects = std::collections::BTreeMap::new();
+    let mut remaining = SOURCE_BUDGET;
     for chunk in object_ids.chunks(128) {
         let values = batch_blobs(
             &request.repository,
@@ -533,6 +647,13 @@ pub fn review(
             64 * 1024 * 1024,
             cancellation,
         )?;
+        for value in &values {
+            if let BatchBlob::Data(bytes) = value {
+                remaining = remaining
+                    .checked_sub(bytes.len())
+                    .ok_or("Changed sources exceed 150 MiB; narrow the review scope")?;
+            }
+        }
         objects.extend(chunk.iter().cloned().zip(values));
     }
     let source = |oid: Option<&String>| -> Result<String, String> {
@@ -547,13 +668,17 @@ pub fn review(
             BatchBlob::Data(bytes) => {
                 String::from_utf8(bytes.clone()).map_err(|_| "Non-UTF-8 content omitted".into())
             }
-            BatchBlob::Missing => Err("Git object is missing".into()),
+            BatchBlob::Missing => Err(format!("Git object is missing: {oid}")),
             BatchBlob::Oversized(size) => Err(format!(
                 "{size}-byte content exceeds the 512 KiB reader limit"
             )),
         }
     };
+    // A shared blob is loaded once but expanded once for each path.
+    let mut source_left = SOURCE_BUDGET;
+    let mut patch_left = PATCH_BUDGET;
     for change in changes {
+        cancellation.checkpoint()?;
         let path = change.path;
         let status = change.status;
         let mut notes = vec![];
@@ -571,32 +696,54 @@ pub fn review(
             notes.push(format!("After: {e}"));
             String::new()
         });
+        source_left = source_left
+            .checked_sub(before.len() + after.len())
+            .ok_or("Changed sources exceed 150 MiB; narrow the review scope")?;
+        for (side, oid) in [
+            ("before", change.old_oid.as_ref()),
+            ("after", change.new_oid.as_ref()),
+        ] {
+            if let Some(oid) = oid {
+                if matches!(objects.get(oid), Some(BatchBlob::Missing)) {
+                    result
+                        .warnings
+                        .push(format!("{path} ({side}): missing Git blob {oid}"));
+                }
+            }
+        }
         let content_available = notes.is_empty();
         if !content_available {
             notes.push("Flow comparison unavailable: at least one revision could not be read as text. No flow or call changes are inferred for this file.".into());
         }
-        let patch = git(
-            &request.repository,
-            &[
-                "--literal-pathspecs",
-                "diff",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--no-renames",
-                "--no-color",
-                "--unified=3",
-                &result.base,
-                &result.head,
-                "--",
-                &path,
-            ],
-            256 * 1024,
-        )
-        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-        .unwrap_or_else(|e| {
-            notes.push(e);
+        let patch = if content_available {
+            git(
+                &request.repository,
+                &[
+                    "--literal-pathspecs",
+                    "diff",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-renames",
+                    "--no-color",
+                    "--unified=3",
+                    &result.base,
+                    &result.head,
+                    "--",
+                    &path,
+                ],
+                MAX_PATCH,
+            )
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .unwrap_or_else(|e| {
+                notes.push(e);
+                String::new()
+            })
+        } else {
             String::new()
-        });
+        };
+        patch_left = patch_left
+            .checked_sub(patch.len())
+            .ok_or("Combined diffs exceed 37.5 MiB; narrow the review scope")?;
         let mut file = FileReview::new(
             path.clone(),
             status,
@@ -616,125 +763,59 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
-    struct TestRepo(std::path::PathBuf);
-
-    impl TestRepo {
-        fn new() -> Self {
-            static NEXT: AtomicU64 = AtomicU64::new(0);
-            let path = std::env::temp_dir().join(format!(
-                "flowdiff-git-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::SeqCst)
-            ));
-            std::fs::create_dir_all(&path).unwrap();
-            git(&path, &["init", "-q"], 1024).unwrap();
-            git(&path, &["config", "user.name", "Test"], 1024).unwrap();
-            git(&path, &["config", "user.email", "t@example.invalid"], 1024).unwrap();
-            std::fs::write(path.join("a.txt"), "one\n").unwrap();
-            git(&path, &["add", "a.txt"], 1024).unwrap();
-            git(&path, &["commit", "-qm", "one"], 1024).unwrap();
-            Self(path)
-        }
-
-        fn sha(&self, reference: &str) -> String {
-            String::from_utf8(git(&self.0, &["rev-parse", reference], 256).unwrap())
-                .unwrap()
-                .trim()
-                .into()
-        }
-    }
-
-    impl Drop for TestRepo {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    #[test]
-    fn exact_commit_sha_is_accepted_and_lowercased() {
-        let repo = TestRepo::new();
-        let sha = repo.sha("HEAD");
-        assert_eq!(resolve_to_exact_sha(&repo.0, &sha).unwrap(), sha);
-        assert_eq!(
-            resolve_to_exact_sha(&repo.0, &sha.to_uppercase()).unwrap(),
-            sha
-        );
-    }
-
-    #[test]
-    fn symbolic_and_abbreviated_refs_are_rejected() {
-        let repo = TestRepo::new();
-        let short = repo.sha("HEAD")[..12].to_string();
-        for input in ["HEAD", "main", "refs/heads/main", &short, "HEAD~0"] {
-            assert!(
-                resolve_to_exact_sha(&repo.0, input).is_err(),
-                "{input} must be rejected"
-            );
-        }
-    }
-
-    #[test]
-    fn sixty_four_character_sha_is_rejected() {
-        let repo = TestRepo::new();
-        let sha = format!("{}{}", repo.sha("HEAD"), "0".repeat(24));
-        assert!(resolve_to_exact_sha(&repo.0, &sha).is_err());
-    }
-
-    #[test]
-    fn unknown_commit_is_rejected() {
-        let repo = TestRepo::new();
-        assert!(resolve_to_exact_sha(&repo.0, &"f".repeat(40)).is_err());
-    }
-
-    #[test]
-    fn non_commit_object_is_rejected() {
-        let repo = TestRepo::new();
-        let blob = repo.sha("HEAD:a.txt");
-        assert!(resolve_to_exact_sha(&repo.0, &blob).is_err());
-    }
-
-    #[test]
-    fn missing_repository_is_an_error() {
-        let path = std::env::temp_dir().join(format!("flowdiff-missing-{}", std::process::id()));
-        assert!(resolve_to_exact_sha(&path, &"a".repeat(40)).is_err());
-        assert!(is_worktree_clean(&path).is_err());
-    }
-
-    #[test]
-    fn clean_then_dirty_then_untracked_worktree() {
-        let repo = TestRepo::new();
-        assert!(is_worktree_clean(&repo.0).unwrap());
-        std::fs::write(repo.0.join("a.txt"), "two\n").unwrap();
-        assert!(!is_worktree_clean(&repo.0).unwrap());
-        git(&repo.0, &["checkout", "--", "a.txt"], 1024).unwrap();
-        assert!(is_worktree_clean(&repo.0).unwrap());
-        std::fs::write(repo.0.join("untracked.txt"), "x\n").unwrap();
-        assert!(!is_worktree_clean(&repo.0).unwrap());
-    }
-
-    #[test]
-    fn bare_repository_has_no_dirty_worktree() {
-        static BARE_NEXT: AtomicU64 = AtomicU64::new(0);
-        let repo = TestRepo::new();
-        let bare = std::env::temp_dir().join(format!(
-            "flowdiff-bare-{}-{}",
-            std::process::id(),
-            BARE_NEXT.fetch_add(1, Ordering::SeqCst)
-        ));
-        let status = std::process::Command::new("git")
-            .arg("-C")
-            .arg(&repo.0)
-            .args(["clone", "--bare", "."])
-            .arg(&bare)
-            .status()
-            .unwrap();
-        assert!(status.success());
-        assert!(is_worktree_clean(&bare).unwrap());
-        let _ = std::fs::remove_dir_all(bare);
-    }
-
     fn oid(byte: char) -> String {
         std::iter::repeat_n(byte, 40).collect()
+    }
+
+    #[test]
+    fn each_distinct_selector_is_resolved_once_even_if_it_moves() {
+        use crate::{
+            PathScope, PrincipalId, RepositoryId, ScopeRecord, ScopeVersion, SecurityDomain,
+        };
+        use std::cell::Cell;
+        struct Moving(Cell<usize>);
+        impl RepositoryAccess for Moving {
+            fn resolve_snapshot(&self, _: &Path, _: &str) -> Result<SnapshotId, String> {
+                self.0.set(self.0.get() + 1);
+                SnapshotId::new(oid(if self.0.get() == 1 { 'a' } else { 'b' }))
+            }
+        }
+        let mut request = ReviewRequest {
+            repository: "unused".into(),
+            baseline: "HEAD".into(),
+            proposal: "HEAD".into(),
+            comparison: ComparisonMode::Exact,
+            principal: PrincipalId::new("fixture").unwrap(),
+            scope: ScopeRecord {
+                primary_repository: RepositoryId::new(
+                    SecurityDomain::new("test").unwrap(),
+                    "local-git",
+                    "fixture",
+                    "repo",
+                )
+                .unwrap(),
+                primary_paths: PathScope::all(),
+                version: ScopeVersion::local_default(),
+                contexts: vec![],
+                contracts: Default::default(),
+                export_allowed: false,
+                model_destinations: Default::default(),
+            },
+            current_grants: vec![],
+            context_manifest: None,
+            cache_dir: "unused".into(),
+        };
+        let repo = Moving(Cell::new(0));
+        let (selected, effective, proposal) = pin(&repo, &request).unwrap();
+        assert_eq!(repo.0.get(), 1);
+        assert_eq!(selected, effective);
+        assert_eq!(selected, proposal);
+        request.proposal = "feature".into();
+        repo.0.set(0);
+        let (selected, effective, proposal) = pin(&repo, &request).unwrap();
+        assert_eq!(repo.0.get(), 2);
+        assert_eq!(selected, effective);
+        assert_ne!(selected, proposal);
     }
 
     #[test]

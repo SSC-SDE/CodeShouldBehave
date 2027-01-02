@@ -2,7 +2,8 @@ use flowdiff::{
     Action, ArtifactStorage, Cancellation, ComparisonMode, FileArtifactStorage, Grant,
     IndexRequest, PathScope, PrincipalId, RepositoryId, ReviewRequest, ScopeRecord, ScopeVersion,
     SecurityDomain, analyze_index, analyze_review, demo_review, prepare_local_context_access,
-    render_html, render_markdown,
+    render_analysis_html, render_analysis_markdown, render_html, render_markdown,
+    select_local_review_root,
 };
 use std::{collections::BTreeSet, env, path::PathBuf, process::ExitCode};
 
@@ -21,6 +22,7 @@ struct Options {
     context_manifest: Option<PathBuf>,
     onboarding_context: Option<PathBuf>,
     internal_artifact: bool,
+    workspace_artifact: bool,
     disable_hld: bool,
     disable_lld: bool,
     cache_dir: PathBuf,
@@ -30,11 +32,19 @@ fn help() -> &'static str {
     "flowdiff — see where code changes its flow\n\nUsage:\n  flowdiff review --base <ref> [--head <ref>] [--repo <path>]\n                  [--output <file>] [--format html|markdown] [--merge-base] [--context <scope-file>] [--cache-dir <path>] [--artifact <json-file>]\n  flowdiff index --repo <path> --base <commit-or-local-ref> [--cache-dir <path>] [--output <file>]\n  flowdiff demo [--output <file>] [--format html|markdown]\n\nConfirmed primary scope (server feature): --onboarding-context <accepted-context.json>. This is trusted operator input, not remote authorization. --internal-artifact retains export policy while writing private host artifacts; do not serve the output files.\nHLD generation (server feature): confirmed component context enables source-backed HLD artifacts. --disable-hld disables new HLD for this comparison and creates a distinct review identity; it does not relabel structural sketches as LLD.\nLLD generation (server feature): confirmed context and HLD enable a scoped Rust LLD catalog and retained syntax input; function details are generated on demand. --disable-lld disables new LLD indexing with a distinct review identity.\nOffline check draft (server feature): --github-repository owner/name --pr-number N --dashboard-origin https://dashboard.example.com --github-check-draft check.json. No GitHub write occurs.\nDefaults: repo ., head HEAD, format html, output review.html (or review.md).\nFor PRs use --merge-base to compare the common ancestor with the head.\nThe --baseline and --proposal flags alias --base and --head. Architecture indexes reuse a local .flowdiff-cache directory.\nFetch PR refs yourself; Flowdiff never contacts the network or runs reviewed code.\nOutput must be a new file; existing files and symlinks are never overwritten.\n"
 }
 
+fn print_help() {
+    print!("{}", help());
+    #[cfg(feature = "server")]
+    println!(
+        "--workspace-artifact adds a private A2 view to --artifact for --github-repository reviews. Never publish the private envelope."
+    );
+}
+
 fn parse() -> Result<Option<(String, Options)>, String> {
     let mut args = env::args().skip(1);
     let command = args.next().unwrap_or_else(|| "--help".into());
     if matches!(command.as_str(), "--help" | "-h" | "help") {
-        print!("{}", help());
+        print_help();
         return Ok(None);
     }
     if command == "--version" {
@@ -59,17 +69,22 @@ fn parse() -> Result<Option<(String, Options)>, String> {
         context_manifest: None,
         onboarding_context: None,
         internal_artifact: false,
+        workspace_artifact: false,
         disable_hld: false,
         disable_lld: false,
         cache_dir: ".flowdiff-cache".into(),
     };
     while let Some(flag) = args.next() {
         if flag == "--help" || flag == "-h" {
-            print!("{}", help());
+            print_help();
             return Ok(None);
         }
         if flag == "--merge-base" {
             options.comparison = ComparisonMode::MergeBase;
+            continue;
+        }
+        if flag == "--workspace-artifact" {
+            options.workspace_artifact = true;
             continue;
         }
         if flag == "--internal-artifact" {
@@ -167,6 +182,14 @@ fn parse() -> Result<Option<(String, Options)>, String> {
     if options.onboarding_context.is_some() {
         return Err("Confirmed onboarding context requires --features server".into());
     }
+    if options.workspace_artifact
+        && (command != "review"
+            || options.artifact.is_none()
+            || options.github_repository.is_none()
+            || !cfg!(feature = "server"))
+    {
+        return Err("--workspace-artifact requires a server build, review, --github-repository and --artifact".into());
+    }
     if options.internal_artifact
         && (options.onboarding_context.is_none()
             || options.artifact.is_none()
@@ -184,9 +207,12 @@ fn parse() -> Result<Option<(String, Options)>, String> {
 }
 
 fn run() -> Result<(), String> {
-    let Some((command, options)) = parse()? else {
+    let Some((command, mut options)) = parse()? else {
         return Ok(());
     };
+    if command != "demo" && options.github_repository.is_none() {
+        options.repository = select_local_review_root(&options.repository)?;
+    }
     let cancellation = Cancellation::default();
     let principal = PrincipalId::new("local-cli-user")?;
     let security_domain = SecurityDomain::new("local-cli")?;
@@ -199,16 +225,7 @@ fn run() -> Result<(), String> {
         }
         RepositoryId::new(security_domain.clone(), "github", owner, name)?
     } else {
-        RepositoryId::new(
-            security_domain.clone(),
-            "local-git",
-            "local-user",
-            options
-                .repository
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("selected-repository"),
-        )?
+        flowdiff::local_repository_id(&options.repository, security_domain.clone())?
     };
     let (contexts, context_grants) = if let Some(manifest) = &options.context_manifest {
         prepare_local_context_access(manifest, &security_domain, &principal)?
@@ -348,13 +365,8 @@ fn run() -> Result<(), String> {
         demo = demo_review();
         &demo
     };
-    let rendered = if options.format == "html" {
-        render_html(review)
-    } else {
-        render_markdown(review)
-    };
     #[cfg(feature = "server")]
-    let artifact = if options.artifact.is_some() || options.check_draft.is_some() {
+    let mut artifact = if options.artifact.is_some() || options.check_draft.is_some() {
         let result = result
             .as_ref()
             .ok_or("Typed artifacts require an actual repository comparison")?;
@@ -392,11 +404,44 @@ fn run() -> Result<(), String> {
         None
     };
     #[cfg(feature = "server")]
+    let output = if let Some(path) = &options.artifact {
+        let artifact = artifact.as_mut().ok_or("Missing typed review artifact")?;
+        let analysis = result.as_ref().ok_or("Missing repository comparison")?;
+        Some((
+            path,
+            artifact.prepare_output(analysis, options.workspace_artifact)?,
+        ))
+    } else {
+        None
+    };
+    #[cfg(feature = "server")]
+    let finalized = artifact
+        .as_ref()
+        .zip(result.as_ref())
+        .map(|(artifact, analysis)| artifact.with_analysis(analysis))
+        .transpose()?;
+    let render = || match (result.as_ref(), options.format.as_str()) {
+        (Some(result), "html") => render_analysis_html(result),
+        (Some(result), _) => render_analysis_markdown(result),
+        (None, "html") => render_html(review),
+        (None, _) => render_markdown(review),
+    };
+    #[cfg(feature = "server")]
+    let rendered = finalized.as_ref().map_or_else(render, |review| {
+        if options.format == "html" {
+            review.render_html()
+        } else {
+            review.render_markdown()
+        }
+    });
+    #[cfg(not(feature = "server"))]
+    let rendered = render();
+    #[cfg(feature = "server")]
     if let Some(path) = &options.check_draft {
         let result = result
             .as_ref()
             .ok_or("Check drafts require an actual repository comparison")?;
-        let draft = artifact
+        let draft = finalized
             .as_ref()
             .ok_or("Missing typed check artifact")?
             .architecture_check_draft(&flowdiff::CheckTarget {
@@ -416,22 +461,13 @@ fn run() -> Result<(), String> {
             path.display()
         );
     }
-    if let Some(path) = &options.artifact {
-        #[cfg(feature = "server")]
-        {
-            FileArtifactStorage.write_new(
-                path,
-                &artifact
-                    .as_ref()
-                    .ok_or("Missing typed review artifact")?
-                    .to_json()?,
-            )?;
-        }
-        #[cfg(not(feature = "server"))]
-        {
-            let _ = path;
-            return Err("--artifact requires a build with --features server".into());
-        }
+    #[cfg(feature = "server")]
+    if let Some((path, bytes)) = output {
+        FileArtifactStorage.write_new(path, &bytes)?;
+    }
+    #[cfg(not(feature = "server"))]
+    if options.artifact.is_some() {
+        return Err("--artifact requires a build with --features server".into());
     }
     FileArtifactStorage.write_new(&options.output, rendered.as_bytes())?;
     println!(

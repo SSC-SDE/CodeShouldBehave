@@ -217,6 +217,34 @@ fn accepted_context_filters_future_pr_files_and_preserves_interpretation_identit
     let serialized = fs::read_to_string(artifact).unwrap();
     let value: serde_json::Value = serde_json::from_str(&serialized).unwrap();
     assert_eq!(value["scope_manifest"]["export_allowed"], false);
+    let html = fs::read_to_string(repo.0.join("review.html")).unwrap();
+    assert!(!html.contains("id='story-export'"));
+    assert!(!html.contains("id='export'"));
+    assert!(!html.contains("id='markdown'"));
+    let embedded = html
+        .split_once("id='review-findings'>")
+        .unwrap()
+        .1
+        .split_once("</script>")
+        .unwrap()
+        .0;
+    let rows: serde_json::Value = serde_json::from_str(embedded).unwrap();
+    let findings = value["canonical"]["findings"].as_array().unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), findings.len());
+    for fact in findings {
+        let row = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row[0] == fact["id"])
+            .unwrap();
+        assert_eq!(row[1], fact["classification"]);
+        assert_eq!(row[8], fact["claim"]);
+        assert_eq!(
+            row[6].as_array().unwrap().len(),
+            fact["evidence"].as_array().unwrap().len()
+        );
+    }
     assert_eq!(value["proposal"], proposal);
     assert_eq!(value["onboarding_context"]["accepted_commit"], baseline);
     assert_eq!(
@@ -277,6 +305,80 @@ fn accepted_context_filters_future_pr_files_and_preserves_interpretation_identit
     assert!(!export.status.success());
     assert!(!repo.0.join("export.md").exists());
     assert!(String::from_utf8_lossy(&export.stderr).contains("Export"));
+}
+
+#[cfg(feature = "server")]
+#[test]
+fn storyboard_and_private_artifact_share_final_design_evidence() {
+    let repo = Repo::new();
+    fs::create_dir_all(repo.0.join("src")).unwrap();
+    let path = repo.0.join("src/lib.rs");
+    fs::write(&path, "pub fn amount() -> i32 { 1 }\n").unwrap();
+    repo.commit("base");
+    let base = git(&repo.0, &["rev-parse", "HEAD"]);
+    fs::write(path, "pub fn amount(n: u64) -> u64 { n }\n").unwrap();
+    repo.commit("proposal");
+    let mut context = confirmed_context(&repo, &base);
+    context["components"] = serde_json::json!([{
+        "id":"app","name":"Application","role":"Library","repository_index":0,
+        "roots":["src"],"stack_candidates":[],"signals":[],"evidence":[],
+        "confidence":"user_supplied","contradictions":[],"decision":"corrected"
+    }]);
+    let receipt = repo.0.join("accepted.json");
+    fs::write(&receipt, context.to_string()).unwrap();
+    let output = repo.0.join("design.html");
+    let json = repo.0.join("design.json");
+    let result = run(
+        &repo,
+        &output,
+        &[
+            "--github-repository",
+            "owner/repo",
+            "--onboarding-context",
+            receipt.to_str().unwrap(),
+            "--internal-artifact",
+            "--workspace-artifact",
+            "--artifact",
+            json.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&fs::read(json).unwrap()).unwrap();
+    let html = fs::read_to_string(output).unwrap();
+    assert!(html.contains(value["canonical_sha256"].as_str().unwrap()));
+    assert!(
+        html.contains("HLD (baseline → proposal)") && html.contains("LLD (baseline → proposal)")
+    );
+    let story = &value["workspace_story"];
+    assert_eq!(story["canonical_sha256"], value["canonical_sha256"]);
+    assert_eq!(story["analysis_review_id"], value["review_id"]);
+    assert_eq!(story["mode"], "exact");
+    assert!(html.contains(story["title"].as_str().unwrap()));
+    assert_eq!(value["scope_manifest"]["export_allowed"], false);
+    let evidence = html
+        .split_once("id='review-findings'>")
+        .unwrap()
+        .1
+        .split_once("</script>")
+        .unwrap()
+        .0;
+    let rows: Vec<serde_json::Value> = serde_json::from_str(evidence).unwrap();
+    let facts = value["canonical"]["findings"].as_array().unwrap();
+    assert_eq!(rows.len(), facts.len());
+    for claim in ["hld_structure_candidate", "lld_structure_candidate"] {
+        let fact = facts
+            .iter()
+            .find(|f| f["claim"] == claim)
+            .expect("design change");
+        assert!(
+            rows.iter()
+                .any(|r| r[0] == fact["id"] && r[1] == fact["classification"] && r[8] == claim)
+        );
+    }
 }
 
 #[cfg(feature = "server")]
@@ -371,6 +473,18 @@ fn offline_check_draft_keeps_real_commit_identity_and_does_not_claim_hld_lld() {
     let serialized = payload.to_string();
     assert!(!serialized.contains("code.rs"));
     assert!(!serialized.contains("fn run"));
+    assert!(
+        payload["output"]["summary"]
+            .as_str()
+            .unwrap()
+            .contains("Compilation was not measured")
+    );
+    assert!(
+        payload["output"]["summary"]
+            .as_str()
+            .unwrap()
+            .contains("Execution is not established")
+    );
     assert!(String::from_utf8_lossy(&output.stdout).contains("no check was published"));
     let untouched = fs::read(&check).unwrap();
     assert!(
@@ -419,6 +533,133 @@ fn reviews_real_commits_without_running_diff_helpers_or_touching_worktree() {
 }
 
 #[test]
+fn real_local_review_opens_on_architecture_and_escapes_evidence_paths() {
+    let repo = Repo::new();
+    let filename = "<review-marker>.rs";
+    fs::write(repo.0.join("unsupported.txt"), "not Rust\n").unwrap();
+    fs::write(repo.0.join(filename), "fn review() {}\n").unwrap();
+    repo.commit("baseline");
+    fs::write(
+        repo.0.join(filename),
+        "fn review(x: bool) { peer.send(); if x { let _ = \"<source-marker>\"; return; } }\n",
+    )
+    .unwrap();
+    fs::write(repo.0.join("port.rs"), "pub trait Port {}\nfn send() {}\n").unwrap();
+    repo.commit("proposal");
+    let output = repo.0.join("architecture.html");
+    let cache = repo.0.join("cache");
+    let result = run(&repo, &output, &["--cache-dir", cache.to_str().unwrap()]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let html = fs::read_to_string(&output).unwrap();
+    assert!(html.contains("aria-selected='true' data-view='overview'"));
+    assert!(html.contains("id='view-source' role='tabpanel' aria-labelledby='tab-source' hidden"));
+    let overview = html.split_once("id='view-overview'").unwrap().1;
+    let (canvas, details) = overview.split_once("id='evidence-drawer'").unwrap();
+    assert!(html.contains("<body class='review-focus'>"));
+    assert!(canvas.contains("Signature changed: review"));
+    assert!(canvas.contains("Branch or loop syntax changed"));
+    // A separate trait is not evidence of a change to review's contract.
+    assert!(!canvas.contains("Port"));
+    assert!(canvas.contains("peer.send()"));
+    assert!(!canvas.contains("New trait:"));
+    assert!(!canvas.contains("responsibility extraction"));
+    assert!(!canvas.contains("finding counts"));
+    assert!(canvas.contains("Coverage and provenance"));
+    assert!(!html.contains("id='export'"));
+    for removed in [
+        "Detailed review",
+        "Export Markdown",
+        "data-all",
+        "class='fine mobile-limit'",
+        "<figcaption>",
+        "Inspect evidence",
+    ] {
+        assert!(!canvas.contains(removed), "{removed}");
+    }
+    assert!(details.contains("<strong>0</strong><span>Unknown findings</span>"));
+    assert!(details.contains("overview-coverage' open><summary>Coverage and limits · LIMITED"));
+    assert!(
+        details.contains("Zero unknown findings does not mean complete coverage or certainty.")
+    );
+    assert!(details.contains("Calls without bounded resolution</th><td>0</td><td>1</td>"));
+    assert!(details.contains("Modified; unpaired paths"));
+    assert!(canvas.contains("href='#finding-"));
+    let data = details
+        .split_once("id='review-findings'>")
+        .unwrap()
+        .1
+        .split_once("</script>")
+        .unwrap()
+        .0;
+    assert!(data.contains(
+        r#""Trait observed in proposal; baseline counterpart not established","","Port""#
+    ));
+    assert!(data.contains(r#""after","\u003creview-marker>.rs",[1,"#));
+    assert!(!data.contains('<'));
+    assert!(html.contains("&lt;review-marker&gt;.rs"));
+    assert!(!html.contains("<review-marker>"));
+    let source = html.split_once("id='view-source'").unwrap().1;
+    let source = source.split_once("</section>").unwrap().0;
+    assert!(source.contains("&lt;source-marker&gt;"));
+    assert!(!source.contains("<source-marker>"));
+    let markdown = repo.0.join("architecture.md");
+    let result = run(
+        &repo,
+        &markdown,
+        &[
+            "--format",
+            "markdown",
+            "--cache-dir",
+            cache.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let markdown = fs::read_to_string(markdown).unwrap();
+    let story = markdown.split_once("## Canonical architecture").unwrap().0;
+    assert!(story.contains("&#60;review-marker&#62;.rs"));
+    assert!(!story.contains("<source-marker>"));
+    assert!(html.contains(&git(&repo.0, &["rev-parse", "HEAD~1"])));
+    assert!(html.contains(&git(&repo.0, &["rev-parse", "HEAD"])));
+}
+
+#[test]
+fn local_review_rejects_parent_discovery_traversal_and_symlink_selection() {
+    let repo = Repo::new();
+    let child = repo.0.join("nested");
+    fs::create_dir(&child).unwrap();
+    fs::write(child.join("scope.rs"), "fn outside_selection() {}\n").unwrap();
+    repo.commit("before");
+    fs::write(
+        child.join("scope.rs"),
+        "fn outside_selection() { return; }\n",
+    )
+    .unwrap();
+    repo.commit("after");
+    let output = repo.0.join("must-not-exist.html");
+    let traversal = child.join("..");
+    let mut rejected = vec![child, traversal];
+    #[cfg(unix)]
+    {
+        let link = repo.0.join("root-link");
+        std::os::unix::fs::symlink(&repo.0, &link).unwrap();
+        rejected.push(link);
+    }
+    for path in rejected {
+        let result = run(&repo, &output, &["--repo", path.to_str().unwrap()]);
+        assert!(!result.status.success(), "accepted {}", path.display());
+        assert!(!output.exists());
+    }
+}
+
+#[test]
 fn refuses_overwrite_and_invalid_refs() {
     let repo = Repo::new();
     fs::write(repo.0.join("a.rs"), "fn a() {}\n").unwrap();
@@ -450,15 +691,95 @@ fn merge_base_excludes_target_branch_only_changes() {
     fs::write(repo.0.join("pr.rs"), "fn feature() {}\n").unwrap();
     repo.commit("feature");
     let out = repo.0.join("review.md");
+    let cache = repo.0.join("cache");
+    let cache = cache.to_str().unwrap();
     let result = run(
         &repo,
         &out,
-        &["--base", &target, "--merge-base", "--format", "markdown"],
+        &[
+            "--base",
+            &target,
+            "--merge-base",
+            "--format",
+            "markdown",
+            "--cache-dir",
+            cache,
+        ],
     );
     assert!(result.status.success());
     let report = fs::read_to_string(out).unwrap();
     assert!(report.contains("pr.rs"));
     assert!(!report.contains("target.rs"));
+    assert!(report.contains(&format!(
+        "Comparison: merge-base · selected {target} · effective {root}"
+    )));
+    let exact = repo.0.join("exact.md");
+    assert!(
+        run(
+            &repo,
+            &exact,
+            &[
+                "--baseline",
+                &target,
+                "--proposal",
+                "HEAD",
+                "--format",
+                "markdown",
+                "--cache-dir",
+                cache
+            ]
+        )
+        .status
+        .success()
+    );
+    let report = fs::read_to_string(exact).unwrap();
+    assert!(report.contains("target.rs"));
+    assert!(report.contains(&format!(
+        "Comparison: exact · selected {target} · effective {target}"
+    )));
+}
+
+#[test]
+fn inaccessible_revision_or_unrelated_history_never_falls_back() {
+    let repo = Repo::new();
+    fs::write(repo.0.join("a.rs"), "fn a() {}\n").unwrap();
+    repo.commit("first");
+    let first = git(&repo.0, &["rev-parse", "HEAD"]);
+    git(&repo.0, &["checkout", "--orphan", "other-root"]);
+    fs::write(repo.0.join("a.rs"), "fn b() {}\n").unwrap();
+    repo.commit("other");
+    let output = repo.0.join("review.html");
+    for (args, message) in [
+        (vec!["--base", "absent"], "Selected baseline unavailable"),
+        (
+            vec!["--base", &first, "--head", "absent"],
+            "Proposal unavailable",
+        ),
+        (vec!["--base", &first, "--merge-base"], "No common ancestor"),
+    ] {
+        let result = run(&repo, &output, &args);
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains(message));
+        assert!(!output.exists());
+    }
+    assert!(run(&repo, &output, &["--base", &first]).status.success());
+}
+
+#[test]
+fn shallow_history_cannot_silently_select_an_exact_comparison() {
+    let repo = Repo::new();
+    fs::write(repo.0.join("a.rs"), "fn a() {}\n").unwrap();
+    repo.commit("base");
+    let base = git(&repo.0, &["rev-parse", "HEAD"]);
+    fs::write(repo.0.join("a.rs"), "fn b() {}\n").unwrap();
+    repo.commit("head");
+    fs::write(repo.0.join(".git/shallow"), format!("{base}\n")).unwrap();
+    let output = repo.0.join("shallow.html");
+    let result = run(&repo, &output, &["--merge-base"]);
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("shallow history"));
+    assert!(!output.exists());
+    assert!(run(&repo, &output, &["--base", &base]).status.success());
 }
 
 #[test]
@@ -567,8 +888,10 @@ fn architecture_index_reuses_cache_and_finds_unchanged_callers_against_exact_pr_
         &repo.0,
         &["update-ref", "refs/remotes/origin/pr/12", "HEAD"],
     );
-    let cache = repo.0.join("cache");
-    let baseline = repo.0.join("baseline.html");
+    // Keep generated HTML and cache records out of the subsequent git add --all.
+    let outputs = Repo::new();
+    let cache = outputs.0.join("cache");
+    let baseline = outputs.0.join("baseline.html");
     let first = Command::new(env!("CARGO_BIN_EXE_flowdiff"))
         .args(["index", "--repo"])
         .arg(&repo.0)
@@ -741,6 +1064,51 @@ fn mirror_read_lease_pins_and_releases_exact_commits() {
         .unwrap();
     assert!(output.status.success());
     assert!(output.stdout.is_empty());
+}
+
+#[cfg(feature = "server")]
+#[test]
+fn local_artifact_preserves_requested_mode_even_when_the_merge_base_is_selected() {
+    let repo = Repo::new();
+    fs::write(repo.0.join("a.rs"), "fn before() {}\n").unwrap();
+    repo.commit("base");
+    let base = git(&repo.0, &["rev-parse", "HEAD"]);
+    fs::write(repo.0.join("a.rs"), "fn after() {}\n").unwrap();
+    repo.commit("head");
+    let path = repo.0.join("local.json");
+    let html = repo.0.join("local.html");
+    let output = run(
+        &repo,
+        &html,
+        &["--merge-base", "--artifact", path.to_str().unwrap()],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(value["comparison_mode"], "merge-base");
+    assert_eq!(value["canonical"]["comparison_mode"], "merge-base");
+    assert_eq!(value["canonical"]["selected_baseline"], base);
+    assert_eq!(value["canonical"]["effective_baseline"], base);
+    assert_eq!(value["canonical"]["proposal"], value["proposal"]);
+    assert_eq!(value["canonical"]["repository"]["provider"], "local-git");
+    assert_eq!(value["canonical"]["version"], "csb-findings-v1");
+    assert_eq!(value["canonical"]["outcome"], "SUCCESS_WITH_FINDINGS");
+    assert!(
+        value["canonical"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|f| f["classification"] == "VERIFIED"
+                && !f["evidence"].as_array().unwrap().is_empty())
+    );
+    assert!(
+        fs::read_to_string(html)
+            .unwrap()
+            .contains("Comparison: merge-base")
+    );
 }
 
 #[cfg(feature = "server")]

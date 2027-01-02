@@ -54,14 +54,15 @@ pub(crate) fn plan(
         .filter(|path| after.contains_key(*path))
         .copied()
         .collect::<BTreeSet<_>>();
+    let complete = architecture.complete();
     let mut deleted = before
         .keys()
-        .filter(|path| !after.contains_key(*path))
+        .filter(|path| complete && !after.contains_key(*path))
         .copied()
         .collect::<BTreeSet<_>>();
     let mut added = after
         .keys()
-        .filter(|path| !before.contains_key(*path))
+        .filter(|path| complete && !before.contains_key(*path))
         .copied()
         .collect::<BTreeSet<_>>();
     let mut changes = Vec::new();
@@ -409,7 +410,7 @@ mod tests {
                 source_path: "src/caller.rs".into(),
                 name: "target".into(),
                 span: None,
-                resolution: ReferenceResolution::Resolved,
+                resolution: ReferenceResolution::NameOnlyCandidate,
                 candidates: vec!["src/target.rs:heuristic:target".into()],
             }],
             ..Architecture::default()
@@ -567,6 +568,19 @@ mod tests {
                 normalized_graph(&after)
             );
         }
+    }
+
+    #[test]
+    fn incomplete_proposal_cannot_prove_deletion_or_a_rename() {
+        let mut graph = Architecture {
+            before: vec![file("old.rs", "same", &["a"], &[])],
+            after: vec![file("new.rs", "same", &["a"], &[])],
+            ..Architecture::default()
+        };
+        graph.after_coverage.files.deferred = 1;
+        let result = plan("base", "head", &graph, false, false);
+        assert!(result.changes.is_empty());
+        assert_eq!(graph.node_status(graph.before.first(), None), "unknown");
     }
 
     #[test]

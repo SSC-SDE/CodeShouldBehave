@@ -5,9 +5,10 @@ The CLI and Docker image generate local interactive reports. The
 [GitHub Action](https://github.com/SSC-SDE/CodeShouldBehave-Action) produces
 a Checks summary. AI is not required.
 
-For release-specific changes, start from the [RC6 source](https://github.com/SSC-SDE/CodeShouldBehave/tree/v0.2.0-rc.6).
-The default branch also contains older server and workspace code. The public
-site serves the homepage and synthetic example, not user reports.
+For exact release reproduction, use the [RC6 source](https://github.com/SSC-SDE/CodeShouldBehave/tree/v0.2.0-rc.6)
+and its lockfile. The [pre-integration tree](https://github.com/SSC-SDE/CodeShouldBehave/tree/38f22b8ab6f4c559ef63ffdc0e7a29569adfd283)
+is the reference for the older design, server, AI and workspace interfaces.
+The public site serves the homepage and synthetic example, not user reports.
 
 Start from an issue or a focused change with a reproducible expected result.
 Keep unsupported, incomplete and deferred outcomes explicit. A structural graph

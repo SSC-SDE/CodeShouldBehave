@@ -13,9 +13,8 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-// Parser-quality evidence is now stable across cold/warm analysis. New identities
-// keep corrected evidence separate from artifacts produced by the old cache.
-pub(crate) const REVIEW_RULE_VERSION: &str = "flowdiff-review-v5";
+// Separate coverage-aware comparisons from historical name-only reviews.
+pub(crate) const REVIEW_RULE_VERSION: &str = "flowdiff-review-v7";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SnapshotId(String);
@@ -62,6 +61,15 @@ pub enum ComparisonMode {
     MergeBase,
 }
 
+impl ComparisonMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Exact => "exact",
+            Self::MergeBase => "merge-base",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ReviewRequest {
     pub repository: PathBuf,
@@ -85,7 +93,7 @@ pub struct IndexRequest {
     pub cache_dir: PathBuf,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct Coverage {
     pub indexed: usize,
     pub unsupported: usize,
@@ -118,6 +126,8 @@ impl Cancellation {
 
 pub struct AnalysisResult {
     pub review_id: ReviewId,
+    pub comparison: ComparisonMode,
+    pub canonical: crate::findings::CanonicalReport,
     pub selected_baseline: SnapshotId,
     pub baseline: SnapshotId,
     pub proposal: SnapshotId,
@@ -131,6 +141,52 @@ pub struct AnalysisResult {
 impl AnalysisResult {
     pub fn scope(&self) -> &ScopeRecord {
         &self.scope
+    }
+
+    pub(crate) fn authorize_site(&self, grants: &[Grant]) -> Result<(), String> {
+        self.authorize(Action::Export, grants, None)?;
+        let scope = self.scope();
+        // Graphs, coverage notes and optional design material can reference
+        // unchanged paths. Never export a wider snapshot under narrower grants.
+        let check = |repository: &crate::RepositoryId, paths: &crate::PathScope| {
+            for action in [Action::Graph, Action::Source, Action::Export] {
+                for root in paths.includes() {
+                    if !grants.iter().any(|grant| {
+                        grant.principal == self.principal
+                            && &grant.repository == repository
+                            && grant.actions.contains(&action)
+                            && grant.paths.allows(root)
+                            && !grant.paths.excludes().any(|excluded| {
+                                paths.allows(excluded)
+                                    && (root == "."
+                                        || excluded
+                                            .strip_prefix(root)
+                                            .is_some_and(|suffix| suffix.starts_with('/')))
+                            })
+                    }) {
+                        return Err("Current grants do not cover the review scope");
+                    }
+                }
+            }
+            Ok(())
+        };
+        check(&scope.primary_repository, &scope.primary_paths)?;
+        for source in &self.review.context {
+            let pin = scope
+                .contexts
+                .iter()
+                .find(|pin| pin.name == source.name && pin.commit.as_str() == source.commit)
+                .ok_or("Context does not match the pinned review")?;
+            check(&pin.repository, &pin.paths)?;
+            if source
+                .files
+                .iter()
+                .any(|file| !pin.paths.allows(&file.path))
+            {
+                return Err("Context evidence outside the pinned scope".into());
+            }
+        }
+        Ok(())
     }
     pub fn authorize(
         &self,
@@ -193,6 +249,20 @@ impl ReviewEngine for LocalReviewEngine {
         request: &ReviewRequest,
         cancellation: &Cancellation,
     ) -> Result<AnalysisResult, String> {
+        Self::review_with_pins(request, cancellation, || {
+            git::pin(&LocalGitRepository, request)
+        })
+    }
+}
+
+impl LocalReviewEngine {
+    // The native worker receives a provider-pinned merge base, not a full
+    // history. Keep admission, comparison identity and analysis identical.
+    pub(crate) fn review_with_pins(
+        request: &ReviewRequest,
+        cancellation: &Cancellation,
+        resolve: impl FnOnce() -> Result<(SnapshotId, SnapshotId, SnapshotId), String>,
+    ) -> Result<AnalysisResult, String> {
         cancellation.checkpoint()?;
         authorize(
             Action::Index,
@@ -201,12 +271,10 @@ impl ReviewEngine for LocalReviewEngine {
             &request.current_grants,
             None,
         )?;
-        let selected_baseline =
-            LocalGitRepository.resolve_snapshot(&request.repository, &request.baseline)?;
-        let mut review = git::review(request, cancellation)?;
+        let (selected_baseline, baseline, proposal) = resolve()?;
         cancellation.checkpoint()?;
-        let baseline = SnapshotId::new(review.base.clone())?;
-        let proposal = SnapshotId::new(review.head.clone())?;
+        let mut review = git::review(request, &baseline, &proposal, cancellation)?;
+        cancellation.checkpoint()?;
         let review_id = ReviewId::from_input(&ReviewIdentityInput {
             repository: request.scope.primary_repository.clone(),
             selected_baseline: selected_baseline.clone(),
@@ -215,7 +283,7 @@ impl ReviewEngine for LocalReviewEngine {
             comparison: request.comparison,
             scope: request.scope.clone(),
             parser_version: crate::parser::RUST_PARSER_VERSION.into(),
-            resolver_version: "flowdiff-name-candidate-v1".into(),
+            resolver_version: "flowdiff-qualified-local-v1".into(),
             rule_version: REVIEW_RULE_VERSION.into(),
         })?;
         review.architecture = architecture::build(&architecture::BuildRequest {
@@ -230,6 +298,13 @@ impl ReviewEngine for LocalReviewEngine {
             current_grants: &request.current_grants,
             cancellation,
         })?;
+        if !review.architecture.complete() {
+            for impact in &mut review.impacts {
+                if matches!(impact.change, "added" | "removed") {
+                    impact.change = "unknown";
+                }
+            }
+        }
         let change_set = crate::incremental::plan(
             baseline.as_str(),
             proposal.as_str(),
@@ -237,11 +312,14 @@ impl ReviewEngine for LocalReviewEngine {
             false,
             false,
         );
-        review.architecture.after = crate::incremental::apply(
-            &review.architecture.before,
-            &review.architecture.after,
-            &change_set,
-        )?;
+        // Replaying a partial plan would carry stale baseline nodes into the proposal.
+        if review.architecture.complete() {
+            review.architecture.after = crate::incremental::apply(
+                &review.architecture.before,
+                &review.architecture.after,
+                &change_set,
+            )?;
+        }
         review.change_set = Some(change_set);
         cancellation.checkpoint()?;
         if let Some(path) = &request.context_manifest {
@@ -263,8 +341,18 @@ impl ReviewEngine for LocalReviewEngine {
             deferred: review.architecture.deferred,
             enumeration_complete: review.architecture.enumeration_complete,
         };
+        let canonical = crate::findings::analyze(
+            request,
+            &review_id,
+            &selected_baseline,
+            &review,
+            cancellation,
+        )?;
+        review.architecture.comparison = Some((request.comparison, selected_baseline.clone()));
         Ok(AnalysisResult {
             review_id,
+            comparison: request.comparison,
+            canonical,
             selected_baseline,
             baseline,
             proposal,

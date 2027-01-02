@@ -9,6 +9,7 @@ pub mod csb_site;
 pub mod design;
 #[cfg(feature = "server")]
 pub mod design_storage;
+pub mod findings;
 mod git;
 #[cfg(feature = "server")]
 pub mod github_app_setup;
@@ -37,6 +38,7 @@ pub mod public_report;
 mod report;
 #[cfg(feature = "server")]
 mod review_artifact;
+mod review_overview;
 mod rollout;
 mod scheduler;
 mod service;
@@ -55,13 +57,17 @@ pub use ai::{ollama::OllamaAdapter, openai::OpenAiAdapter};
 #[cfg(feature = "ai")]
 pub mod csb_explain;
 pub use analysis::Review;
+pub use architecture::SideCoverage;
 pub use core::{
     AnalysisResult, ArtifactStorage, Cancellation, Clock, ComparisonMode, Coverage,
     FileArtifactStorage, IndexRequest, LocalGitRepository, LocalReviewEngine, MirrorUpdater,
     RepositoryAccess, ReviewEngine, ReviewRequest, ScopeVersion, SnapshotId, SystemClock,
     analyze_index, analyze_review,
 };
-pub use git::{MirrorReadLease, is_worktree_clean, resolve_to_exact_sha};
+pub use git::{
+    MirrorReadLease, is_worktree_clean, local_repository_id, resolve_to_exact_sha,
+    select_local_review_root,
+};
 #[cfg(feature = "server")]
 pub use github_check::{ARCHITECTURE_CHECK_NAME, ArchitectureCheckDraft, CheckOutput, CheckTarget};
 #[cfg(feature = "server")]
@@ -117,10 +123,22 @@ pub use storage::{
 };
 
 #[cfg(feature = "server")]
-pub use review_artifact::ReviewArtifact;
+pub use review_artifact::{FinalizedReview, ReviewArtifact};
 
 pub fn render_html(result: &Review) -> String {
     report::html(result)
+}
+
+pub fn render_analysis_html(result: &AnalysisResult) -> String {
+    report::html_with_findings(
+        &result.review,
+        Some(&result.canonical),
+        result.scope().export_allowed,
+    )
+}
+
+pub fn render_analysis_markdown(result: &AnalysisResult) -> String {
+    report::markdown_with_findings(&result.review, Some(&result.canonical))
 }
 
 pub fn render_html_with_design(result: &Review, design: &csb_site::DesignReport) -> String {

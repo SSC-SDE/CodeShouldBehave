@@ -35,8 +35,7 @@ struct Repo {
 }
 
 impl Repo {
-    #[cfg(feature = "server")]
-    fn bare() -> Self {
+    fn empty() -> Self {
         let scratch = Scratch::new();
         let repo = Self { scratch };
         repo.git(&["init", "-q"]);
@@ -46,11 +45,7 @@ impl Repo {
     }
 
     fn new() -> Self {
-        let scratch = Scratch::new();
-        let repo = Self { scratch };
-        repo.git(&["init", "-q"]);
-        repo.git(&["config", "user.name", "csb test"]);
-        repo.git(&["config", "user.email", "test@example.invalid"]);
+        let repo = Self::empty();
         repo.write(
             "src/lib.rs",
             "fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n",
@@ -310,16 +305,163 @@ fn review_emits_index_manifest_sources_and_summary() {
     assert_eq!(sources.len(), 1);
     let summary = fs::read_to_string(out.join("summary.md")).unwrap();
     assert!(summary.contains("## CodeShouldBehave Review"));
-    assert!(summary.contains("### Behavioral changes"));
-    assert!(summary.contains("multiply"));
+    assert!(
+        summary.contains("Build time:")
+            && summary.contains("Runtime:")
+            && summary.contains("Review:")
+    );
+    assert!(!summary.contains("multiply") && !summary.contains("src/lib.rs"));
+    let html = fs::read_to_string(out.join("index.html")).unwrap();
+    let md = fs::read_to_string(out.join("review.md")).unwrap();
+    assert!(html.contains("view-overview") && html.contains("multiply"));
+    assert!(md.contains("multiply"));
     let index: serde_json::Value =
         serde_json::from_slice(&fs::read(out.join("index.json")).unwrap()).unwrap();
     assert_eq!(index["schema"], "csb-local-review-v1");
+    assert_eq!(index["routes"]["canonical"], "canonical.json");
+    let digest = index["canonical_sha256"].as_str().unwrap();
+    assert!(html.contains(digest) && md.contains(digest));
+    let canonical: serde_json::Value =
+        serde_json::from_slice(&fs::read(out.join("canonical.json")).unwrap()).unwrap();
+    assert_eq!(canonical["version"], "csb-findings-v1");
+    assert_eq!(canonical["input_id"], index["analysis_review_id"]);
+    assert_eq!(canonical["comparison_mode"], "exact");
+    assert_eq!(canonical["effective_baseline"], base);
+    assert_eq!(canonical["proposal"], head);
     assert_eq!(index["verdict"]["kind"], "change_detected");
     let manifest: serde_json::Value =
         serde_json::from_slice(&fs::read(out.join("manifest.json")).unwrap()).unwrap();
     assert_eq!(manifest["schema"], "csb-local-manifest-v1");
     assert!(!manifest["content_sha256"].as_str().unwrap().is_empty());
+}
+
+#[test]
+fn merge_base_pins_and_restricted_summary_match_the_engine() {
+    let repo = Repo::new();
+    let ancestor = repo.git(&["rev-parse", "HEAD"]);
+    let selected = repo.git(&["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "other"]);
+    repo.write("src/lib.rs", "pub fn private_sentinel() -> bool { true }\n");
+    let head = repo.commit("proposal");
+    let scratch = Scratch::new();
+    let out = scratch.join("review");
+    let result = csb(&[
+        "review",
+        "--repo",
+        repo.path().to_str().unwrap(),
+        "--baseline",
+        &selected,
+        "--proposal",
+        &head,
+        "--merge-base",
+        "--out-dir",
+        out.to_str().unwrap(),
+        "--summary",
+        "markdown",
+        "--cache-dir",
+        scratch.join("cache").to_str().unwrap(),
+    ]);
+    assert_eq!(result.status.code(), Some(0), "{}", stderr(&result));
+    let summary = stdout(&result);
+    assert_eq!(summary, fs::read_to_string(out.join("summary.md")).unwrap());
+    assert!(
+        summary.contains("(merge-base)")
+            && summary.contains(&ancestor)
+            && summary.contains(&selected)
+    );
+    assert!(!summary.contains("private_sentinel") && !summary.contains("src/lib.rs"));
+    let canonical: serde_json::Value =
+        serde_json::from_slice(&fs::read(out.join("canonical.json")).unwrap()).unwrap();
+    assert_eq!(canonical["selected_baseline"], selected);
+    assert_eq!(canonical["effective_baseline"], ancestor);
+    assert_eq!(canonical["proposal"], head);
+    assert_eq!(canonical["comparison_mode"], "merge-base");
+    #[cfg(feature = "server")]
+    {
+        let output = Command::new(env!("CARGO_BIN_EXE_flowdiff"))
+            .current_dir(&scratch.0)
+            .args(["review", "--repo"])
+            .arg(repo.path())
+            .args([
+                "--base",
+                &selected,
+                "--head",
+                &head,
+                "--merge-base",
+                "--artifact",
+                "comparison.json",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", stderr(&output));
+        let artifact: serde_json::Value =
+            serde_json::from_slice(&fs::read(scratch.join("comparison.json")).unwrap()).unwrap();
+        let index: serde_json::Value =
+            serde_json::from_slice(&fs::read(out.join("index.json")).unwrap()).unwrap();
+        assert_eq!(artifact["canonical"], canonical);
+        assert_eq!(artifact["canonical_sha256"], index["canonical_sha256"]);
+    }
+}
+
+#[test]
+fn local_verifier_preserves_legacy_sites_but_rejects_missing_and_duplicate_entries() {
+    let repo = Repo::new();
+    let base = repo.git(&["rev-parse", "HEAD"]);
+    let head = repo.change_and_commit();
+    let scratch = Scratch::new();
+    let out = scratch.join("site");
+    assert!(review(&repo, &base, &head, &out, &[]).status.success());
+    let verify = || csb(&["verify", "--dir", out.to_str().unwrap()]);
+    let load = |name| {
+        serde_json::from_slice::<serde_json::Value>(&fs::read(out.join(name)).unwrap()).unwrap()
+    };
+    let mut manifest = load("manifest.json");
+    let mut index = load("index.json");
+    let save = |name, doc: &serde_json::Value| {
+        fs::write(out.join(name), serde_json::to_vec(doc).unwrap()).unwrap()
+    };
+    let files = manifest["files"].as_array_mut().unwrap();
+    files.retain(|entry| entry["path"] != "canonical.json");
+    save("manifest.json", &manifest);
+    assert_eq!(verify().status.code(), Some(1));
+    // Synthetic v1 compatibility case: the original index had no canonical route.
+    fs::remove_file(out.join("canonical.json")).unwrap();
+    index["routes"].as_object_mut().unwrap().remove("canonical");
+    index.as_object_mut().unwrap().remove("canonical_sha256");
+    index.as_object_mut().unwrap().remove("comparison_mode");
+    save("index.json", &index);
+    let bytes = fs::read(out.join("index.json")).unwrap();
+    let digest = flowdiff::csb_site::sha256(&bytes);
+    manifest["content_sha256"] = serde_json::json!(digest);
+    let files = manifest["files"].as_array_mut().unwrap();
+    let entry = files
+        .iter_mut()
+        .find(|entry| entry["path"] == "index.json")
+        .unwrap();
+    entry["bytes"] = serde_json::json!(bytes.len());
+    entry["sha256"] = serde_json::json!(digest);
+    save("manifest.json", &manifest);
+    let accepted = verify();
+    assert!(accepted.status.success(), "{}", stderr(&accepted));
+    let files = manifest["files"].as_array_mut().unwrap();
+    files.push(files[0].clone());
+    save("manifest.json", &manifest);
+    assert_eq!(verify().status.code(), Some(1));
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_source_directory_is_not_a_verified_local_artifact() {
+    let repo = Repo::new();
+    let base = repo.git(&["rev-parse", "HEAD"]);
+    let head = repo.change_and_commit();
+    let scratch = Scratch::new();
+    let out = scratch.join("site");
+    assert!(review(&repo, &base, &head, &out, &[]).status.success());
+    fs::rename(out.join("sources"), scratch.join("moved")).unwrap();
+    std::os::unix::fs::symlink(scratch.join("moved"), out.join("sources")).unwrap();
+    let verified = csb(&["verify", "--dir", out.to_str().unwrap()]);
+    assert_eq!(verified.status.code(), Some(1));
+    assert!(stderr(&verified).contains("Linked"));
 }
 
 #[test]
@@ -402,6 +544,187 @@ fn summary_formats_are_machine_readable() {
 }
 
 #[test]
+fn bare_repository_is_clean_but_not_a_cli_worktree() {
+    let repo = Repo::new();
+    let scratch = Scratch::new();
+    let bare = scratch.join("mirror.git");
+    repo.git(&["clone", "--bare", ".", bare.to_str().unwrap()]);
+    assert!(flowdiff::is_worktree_clean(&bare).unwrap());
+    let head = repo.git(&["rev-parse", "HEAD"]);
+    let out = scratch.join("out");
+    let result = csb(&[
+        "review",
+        "--repo",
+        bare.to_str().unwrap(),
+        "--base",
+        &head,
+        "--head",
+        &head,
+        "--out-dir",
+        out.to_str().unwrap(),
+    ]);
+    assert_eq!(result.status.code(), Some(2));
+    assert!(stderr(&result).contains("standalone Git worktree"));
+    assert!(!out.exists());
+}
+
+#[test]
+fn explicit_context_is_included_in_the_local_report() {
+    let repo = Repo::new();
+    let context = Repo::new();
+    context.write("src/client.rs", "pub fn consumer() { add(1, 2); }\n");
+    context.commit("consumer");
+    let base = repo.git(&["rev-parse", "HEAD"]);
+    let head = repo.change_and_commit();
+    let scratch = Scratch::new();
+    let manifest = scratch.join("scope.tsv");
+    fs::write(
+        &manifest,
+        format!(
+            "repository\tConsumer\t{}\tHEAD\tsrc/client.rs\t-\n",
+            context.path().display()
+        ),
+    )
+    .unwrap();
+    let out = scratch.join("out");
+    let output = review(
+        &repo,
+        &base,
+        &head,
+        &out,
+        &["--context", manifest.to_str().unwrap()],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        fs::read_to_string(out.join("review.md"))
+            .unwrap()
+            .contains("fn consumer()")
+    );
+    assert!(
+        !fs::read_to_string(out.join("summary.md"))
+            .unwrap()
+            .contains("client.rs")
+    );
+}
+
+#[test]
+fn parser_failures_cannot_produce_a_complete_review() {
+    let repo = Repo::empty();
+    repo.write("lib.rs", "pub fn value() -> i32 { 1 }\n");
+    let valid = repo.commit("valid");
+    repo.write("lib.rs", "pub fn value( {\n");
+    let broken = repo.commit("broken");
+    repo.write("lib.rs", "pub fn value( {{\n");
+    let still_broken = repo.commit("still broken");
+    let scratch = Scratch::new();
+    for (base, head, outcome) in [
+        (&valid, &broken, "PARTIAL_FAILURE"),
+        (&broken, &still_broken, "FAILED"),
+    ] {
+        let out = scratch.join(outcome);
+        let output = review(&repo, base, head, &out, &["--summary", "json"]);
+        assert_review_status(&output, &out, true);
+        let canonical: serde_json::Value =
+            serde_json::from_slice(&fs::read(out.join("canonical.json")).unwrap()).unwrap();
+        assert_eq!(canonical["outcome"], outcome);
+    }
+}
+
+#[test]
+fn context_limits_and_empty_selections_affect_review_status_without_leaking_notes() {
+    let repo = Repo::new();
+    let base = repo.git(&["rev-parse", "HEAD"]);
+    let head = repo.change_and_commit();
+    let context = Repo::empty();
+    for n in 0..40 {
+        context.write(&format!("clients/{n}.rs"), "fn client() {}\n");
+    }
+    let exact = context.commit("40 files");
+    context.write("clients/extra.rs", "fn extra() {}\n");
+    context.write("hidden/private.rs", "binary\0content");
+    let over = context.commit("41 files and a binary outside clients");
+    let scratch = Scratch::new();
+    let manifest = scratch.join("scope.tsv");
+    for (case, commit, scope, incomplete) in [
+        ("exact", &exact, "clients", false),
+        ("over", &over, "clients", true),
+        ("empty", &over, "missing", true),
+        ("binary", &over, "hidden", true),
+    ] {
+        fs::write(
+            &manifest,
+            format!(
+                "repository\tConsumer\t{}\t{commit}\t{scope}\t-\n",
+                context.path().display()
+            ),
+        )
+        .unwrap();
+        let out = scratch.join(case);
+        let output = review(
+            &repo,
+            &base,
+            &head,
+            &out,
+            &["--summary", "json", "--context", manifest.to_str().unwrap()],
+        );
+        assert_review_status(&output, &out, incomplete);
+        let summary = fs::read_to_string(out.join("summary.md")).unwrap();
+        assert!(!summary.contains("private.rs") && !summary.contains("Consumer"));
+        if case == "over" {
+            assert!(
+                fs::read_to_string(out.join("index.html"))
+                    .unwrap()
+                    .contains("Stopped at 40 files")
+            );
+        }
+    }
+}
+
+#[test]
+fn omitted_patch_marks_every_review_surface_incomplete() {
+    let repo = Repo::new();
+    let base = repo.git(&["rev-parse", "HEAD"]);
+    repo.write(
+        "src/lib.rs",
+        &format!("// {}\nfn updated() {{}}\n", "x".repeat(256 * 1024)),
+    );
+    let head = repo.commit("valid source with a patch over the diff limit");
+    let scratch = Scratch::new();
+    let out = scratch.join("out");
+    let output = review(&repo, &base, &head, &out, &["--summary", "json"]);
+    assert_review_status(&output, &out, true);
+}
+
+fn assert_review_status(output: &Output, out: &Path, incomplete: bool) {
+    assert_eq!(
+        output.status.code(),
+        Some(i32::from(incomplete)),
+        "{}",
+        stderr(output)
+    );
+    let summary: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(summary["incomplete"], incomplete);
+    assert_eq!(summary["verdict"]["kind"] == "incomplete", incomplete);
+    for name in ["index.json", "manifest.json"] {
+        let doc: serde_json::Value =
+            serde_json::from_slice(&fs::read(out.join(name)).unwrap()).unwrap();
+        assert_eq!(doc["incomplete"], incomplete, "{name}");
+        if name == "index.json" {
+            assert_eq!(doc["verdict"], summary["verdict"]);
+        }
+    }
+    assert_eq!(
+        fs::read_to_string(out.join("summary.md"))
+            .unwrap()
+            .contains("Coverage is incomplete"),
+        incomplete
+    );
+    let verified = csb(&["verify", "--dir", out.to_str().unwrap()]);
+    assert!(verified.status.success());
+    assert_eq!(stderr(&verified).contains("incomplete"), incomplete);
+}
+
+#[test]
 fn unsupported_language_exits_one_and_marks_incomplete() {
     let repo = Repo::new();
     let base = repo.git(&["rev-parse", "HEAD"]);
@@ -431,8 +754,13 @@ impl Drop for Server {
 }
 
 fn start_server(directory: &Path) -> (Server, String) {
+    start_server_with_args(directory, &[])
+}
+
+fn start_server_with_args(directory: &Path, extra: &[&str]) -> (Server, String) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_csb"))
         .args(["serve", "--dir", directory.to_str().unwrap(), "--port", "0"])
+        .args(extra)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -447,16 +775,73 @@ fn start_server(directory: &Path) -> (Server, String) {
 }
 
 fn get(url: &str, path: &str) -> String {
+    request(url, "GET", path)
+}
+
+fn request(url: &str, method: &str, path: &str) -> String {
     let address = url.trim_start_matches("http://").trim_end_matches('/');
     let mut stream = TcpStream::connect(address).unwrap();
     write!(
         stream,
-        "GET {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+        "{method} {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
     )
     .unwrap();
     let mut response = Vec::new();
     stream.read_to_end(&mut response).unwrap();
     String::from_utf8_lossy(&response).into_owned()
+}
+
+#[test]
+fn serve_resolves_nested_public_directory_indexes_without_leaking_unlisted_files() {
+    use flowdiff::csb_site::sha256;
+    use serde_json::json;
+
+    let scratch = Scratch::new();
+    let out = scratch.join("public");
+    fs::create_dir_all(out.join("preview/v0.2.0-rc.1/workspace")).unwrap();
+    fs::create_dir_all(out.join("workspace")).unwrap();
+    fs::create_dir_all(out.join("private")).unwrap();
+    let files = [
+        ("index.html", "landing"),
+        ("index.json", "{}"),
+        ("preview/v0.2.0-rc.1/index.html", "nested landing"),
+        (
+            "preview/v0.2.0-rc.1/workspace/index.html",
+            "nested workspace",
+        ),
+        ("workspace/index.html", "workspace"),
+    ];
+    let entries = files.map(|(path, body)| {
+        fs::write(out.join(path), body).unwrap();
+        json!({"path":path,"bytes":body.len(),"sha256":sha256(body.as_bytes())})
+    });
+    fs::write(out.join("private/index.html"), "unlisted private content").unwrap();
+    let manifest = json!({"schema_version":"csb-public-site-v1","files":entries}).to_string();
+    fs::write(out.join("site-manifest.json"), &manifest).unwrap();
+    let receipt = sha256(manifest.as_bytes());
+    let (_server, url) = start_server_with_args(&out, &["--site-sha256", &receipt]);
+    for (path, body) in [
+        ("/", "landing"),
+        ("/workspace/", "workspace"),
+        ("/preview/v0.2.0-rc.1/", "nested landing"),
+        ("/preview/v0.2.0-rc.1/workspace/", "nested workspace"),
+    ] {
+        let response = get(&url, path);
+        assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+        assert!(response.ends_with(body), "{response}");
+        let head = request(&url, "HEAD", path);
+        assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+        assert!(head.ends_with("\r\n\r\n"), "{head}");
+    }
+    for path in [
+        "/workspace/../private/",
+        "/preview/v0.2.0-rc.1/missing/",
+        "/private/",
+        "/%2e%2e/private/",
+        "invalid-target/",
+    ] {
+        assert!(get(&url, path).starts_with("HTTP/1.1 404"), "{path}");
+    }
 }
 
 #[test]
@@ -476,6 +861,10 @@ fn serve_returns_the_generated_site() {
     assert!(index.contains("CodeShouldBehave"));
     let json = get(&url, "/index.json");
     assert!(json.contains("csb-local-review-v1"));
+    assert!(!index.contains("Access-Control-Allow-Origin"));
+    assert!(get(&url, "/canonical.json").contains("csb-findings-v1"));
+    fs::write(out.join("private.txt"), "unlisted").unwrap();
+    assert!(get(&url, "/private.txt").starts_with("HTTP/1.1 404"));
     let traversal = get(&url, "/%2e%2e/manifest.json");
     assert!(traversal.starts_with("HTTP/1.1 404"), "{traversal}");
 }
@@ -491,7 +880,7 @@ fn serve_rejects_directories_without_review_output() {
 #[cfg(feature = "server")]
 #[test]
 fn auto_design_emits_provisional_hld_and_lld() {
-    let repo = Repo::bare();
+    let repo = Repo::empty();
     let base = repo.cargo_workspace();
     let head = repo.change_workspace();
     let scratch = Scratch::new();
@@ -526,7 +915,7 @@ fn auto_design_emits_provisional_hld_and_lld() {
 #[cfg(feature = "server")]
 #[test]
 fn auto_design_is_deterministic() {
-    let repo = Repo::bare();
+    let repo = Repo::empty();
     let base = repo.cargo_workspace();
     let head = repo.change_workspace();
     let scratch = Scratch::new();
@@ -654,6 +1043,26 @@ fn design_context_accepts_a_confirmed_local_file() {
     let artifact: serde_json::Value =
         serde_json::from_slice(&fs::read(out.join("artifact.json")).unwrap()).unwrap();
     assert_eq!(artifact["authority"], "confirmed");
+
+    for (field, wrong) in [
+        ("/repository/name", "another-checkout"),
+        ("/repository/provider", "github"),
+        ("/commit", base.as_str()),
+    ] {
+        let mut invalid = context.clone();
+        *invalid.pointer_mut(field).unwrap() = wrong.into();
+        fs::write(&context_path, serde_json::to_vec(&invalid).unwrap()).unwrap();
+        let rejected = scratch.join("rejected");
+        let result = review(
+            &repo,
+            &base,
+            &head,
+            &rejected,
+            &["--design-context", context_path.to_str().unwrap()],
+        );
+        assert!(!result.status.success(), "{field}");
+        assert!(!rejected.exists(), "{field}");
+    }
 }
 
 #[cfg(not(feature = "server"))]
