@@ -61,6 +61,8 @@ csb serve --dir review/ --open
 
 Use a new or empty output directory. Exit code `1` from `csb review` means coverage is incomplete. Keep the generated report private if it contains private source.
 
+For coding agents, the [local MCP development build](docs/MCP_USAGE.md) compares two commits and returns a four-line brief. Interactive HTML is opt-in and stays on your machine.
+
 </details>
 
 <details>
