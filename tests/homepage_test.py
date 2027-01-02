@@ -3,6 +3,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from urllib.parse import urljoin, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
@@ -35,6 +36,24 @@ class HomepageTests(unittest.TestCase):
                         if url.path.endswith('/'):
                             target /= 'index.html'
                         self.assertTrue(target.is_file(), href)
+
+    def test_rejects_linked_and_oversized_inputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            assets = root / 'website'
+            assets.mkdir()
+            source = assets / 'index.html'
+            source.write_bytes(b'private')
+            (assets / '404.html').symlink_to(source)
+            (root / 'alias').symlink_to(assets, target_is_directory=True)
+            with patch.object(homepage, 'ROOT', root):
+                for path in ('website/404.html', 'alias/index.html'):
+                    with self.subTest(path=path), self.assertRaises(ValueError):
+                        homepage.read_asset(path)
+                with source.open('wb') as stream:
+                    stream.truncate(512 * 1024 + 1)
+                with self.assertRaises(ValueError):
+                    homepage.read_asset('website/index.html')
 
     def test_old_output_cannot_be_reused(self):
         with tempfile.TemporaryDirectory() as tmp:

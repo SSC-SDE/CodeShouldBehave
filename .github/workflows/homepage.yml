@@ -25,8 +25,18 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          test "$(gh api repos/$GITHUB_REPOSITORY/actions/workflows/csb-public-controller.yml --jq .state)" = disabled_manually
           test "$(gh api repos/$GITHUB_REPOSITORY/commits/main --jq .sha)" = "$GITHUB_SHA"
+          # A retired writer may be absent, but never active or unaccounted for.
+          controller=.github/workflows/csb-public-controller.yml
+          present=false
+          if [[ -e "$controller" ]]; then present=true; fi
+          gh api "repos/$GITHUB_REPOSITORY/actions/workflows?per_page=100" |
+            jq -e --arg path "$controller" --argjson present "$present" '
+              .total_count == (.workflows | length) and
+              any(.workflows[]; .path == ".github/workflows/homepage.yml" and .state == "active") and
+              ([.workflows[] | select(.id == 395382494 or .path == $path)] |
+                (($present | not) or any(.[]; .path == $path and .state == "disabled_manually")) and
+                all(.[]; .state == "disabled_manually" or .state == "deleted"))'
           gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?per_page=100" | jq -e '
             .total_count == (.artifacts | length) and
             (([.artifacts[] | select(.expired == false) | .size_in_bytes] | add // 0) + 8388608 <= 180355072)'
