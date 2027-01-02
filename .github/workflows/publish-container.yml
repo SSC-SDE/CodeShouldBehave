@@ -5,13 +5,62 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      operation:
+        description: Move only the latest alias, without rebuilding
+        type: choice
+        required: true
+        options: [promote-rc6, restore-previous]
 
 permissions:
   contents: read
   packages: write
 
+concurrency:
+  group: csb-container-publication
+  cancel-in-progress: false
+
 jobs:
+  latest:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'SSC-SDE/CodeShouldBehave'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Promote or restore the exact qualified multi-platform index
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OPERATION: ${{ inputs.operation }}
+        run: |
+          set -euo pipefail
+          image=ghcr.io/ssc-sde/csb
+          previous=sha256:df3f592939a97bc0a4f751bc55333097b543f623f16426993d076ec3f4b282fb
+          rc6=sha256:a04f547c4e765174ab1142dfe48a46207b607fcb37b335c34f389512c75d3970
+          case "$OPERATION" in
+            promote-rc6) from=$previous; to=$rc6 ;;
+            restore-previous) from=$rc6; to=$previous ;;
+            *) exit 1 ;;
+          esac
+          test "$(gh api repos/$GITHUB_REPOSITORY/commits/main --jq .sha)" = "$GITHUB_SHA"
+          export DOCKER_CONFIG="$RUNNER_TEMP/registry"
+          mkdir -m 700 "$DOCKER_CONFIG"
+          trap 'docker logout ghcr.io' EXIT
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          digest() {
+            docker buildx imagetools inspect "$image:$1" | awk '$1 == "Digest:" {print $2}'
+          }
+          test "$(digest v0.2.0-rc.6)" = "$rc6"
+          test "$(digest v1)" = "$previous"
+          current=$(digest latest)
+          if [[ "$current" != "$to" ]]; then
+            test "$current" = "$from"
+            docker buildx imagetools create --tag "$image:latest" "$image@$to"
+          fi
+          test "$(digest latest)" = "$to"
+          echo "Verified latest: $to"
+
   publish:
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -32,6 +81,5 @@ jobs:
           push: true
           tags: |
             ${{ steps.image.outputs.name }}:${{ github.ref_name }}
-            ${{ steps.image.outputs.name }}:latest
           cache-from: type=gha
           cache-to: type=gha,mode=max

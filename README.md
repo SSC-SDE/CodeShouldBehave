@@ -66,7 +66,7 @@ Use a new or empty output directory. Exit code `1` from `csb review` means cover
 <details>
 <summary><strong>Get the Docker image</strong></summary>
 
-Use the RC6 image for Linux AMD64 or ARM64. The `latest` tag does not select this release candidate.
+Use `ghcr.io/ssc-sde/csb:latest` for the default Linux AMD64 or ARM64 image. Pin RC6 explicitly to keep the same interactive report across updates:
 
 ```sh
 docker pull ghcr.io/ssc-sde/csb:v0.2.0-rc.6
