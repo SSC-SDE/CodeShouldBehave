@@ -1,0 +1,62 @@
+name: Public homepage
+on:
+  push:
+    branches: [main]
+    paths: ['website/**', 'scripts/homepage.py', '.github/workflows/homepage.yml']
+  workflow_dispatch:
+    inputs:
+      rollback:
+        description: Restore the verified pre-cutover site
+        type: boolean
+        default: false
+permissions: {}
+concurrency:
+  group: csb-public-controller-${{ github.repository_id }}
+  cancel-in-progress: false
+jobs:
+  stage:
+    if: github.ref == 'refs/heads/main' && github.repository == 'SSC-SDE/CodeShouldBehave' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check publisher ownership and reserve artifact capacity
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh api repos/$GITHUB_REPOSITORY/actions/workflows/csb-public-controller.yml --jq .state)" = disabled_manually
+          test "$(gh api repos/$GITHUB_REPOSITORY/commits/main --jq .sha)" = "$GITHUB_SHA"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?per_page=100" | jq -e '
+            .total_count == (.artifacts | length) and
+            (([.artifacts[] | select(.expired == false) | .size_in_bytes] | add // 0) + 73400320 <= 180355072)'
+      - name: Verify the retained workspace and build the site
+        env:
+          ROLLBACK: ${{ inputs.rollback }}
+        run: |
+          flags=()
+          if [[ $ROLLBACK == true ]]; then flags+=(--rollback); fi
+          python3 -B scripts/homepage.py "$RUNNER_TEMP/site" "${flags[@]}"
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9
+        with:
+          path: ${{ runner.temp }}/site
+          include-hidden-files: true
+          retention-days: 1
+  publish:
+    needs: stage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    environment:
+      name: github-pages
+      url: ${{ steps.pages.outputs.page_url }}
+    permissions:
+      pages: write
+      id-token: write
+    steps:
+      - id: pages
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e

@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" /><meta
+    name="viewport"
+    content="width=device-width,initial-scale=1"
+  /><title>CodeShouldBehave · Review Rust changes</title
+  ><meta
+    http-equiv="Content-Security-Policy"
+    content="default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'"
+  /><meta
+    name="description"
+    content="Compare Rust commits without running the code. Try an interactive before-and-after sequence, review caller impact and set up GitHub Checks."
+  /><link
+    rel="canonical"
+    href="https://ssc-sde.github.io/CodeShouldBehave/"
+  /><link rel="icon" href="assets/landing/favicon.png" /><link
+    rel="stylesheet"
+    href="home/site.css"
+  />
+  <script defer src="home/site.js"></script>
+  <body data-theme="Tide">
+    <header>
+      <div class="wrap line">
+        <a class="brand" href="#">CodeShouldBehave</a>
+        <nav>
+          <a href="#checks">GitHub Action</a><a href="#start">Get started</a
+          ><label
+            ><span>Themes</span>
+            <select aria-label="Themes">
+              <option>Tide</option>
+              <option>Signal</option>
+              <option>Bloom</option>
+              <option>Blueprint</option>
+            </select></label
+          >
+        </nav>
+      </div>
+    </header>
+    <div class="wrap">
+      <main>
+        <section class="intro">
+          <h1>See what changes<br /><span>before you merge.</span></h1>
+          <div>
+            <p>
+              Compare two Rust commits. Follow the calls that changed and see
+              what the caller gets back.
+            </p>
+            <div class="actions">
+              <a href="#report" class="btn">Try the demo ↓</a
+              ><a href="#start">Get started →</a>
+            </div>
+          </div>
+        </section>
+        <section id="report" class="demo">
+          <div class="sample">
+            <strong>Sample PR · Order validation</strong
+            ><a href="home/sample.html" target="_blank">Full report ↗</a>
+          </div>
+          <iframe
+            src="home/sample.html"
+            title="Live example: review an early return before saving an order"
+          ></iframe>
+        </section>
+        <section class="secondary" id="checks">
+          <div>
+            <h2>What should I check in this PR?</h2>
+            <p>
+              Get a review question in GitHub Checks. Expand the optimistic or
+              pessimistic perspective to see what to test.
+            </p>
+            <a
+              class="ink"
+              href="https://github.com/SSC-SDE/CodeShouldBehave-Action/actions/runs/53188788883"
+              target="_blank"
+              >View the GitHub run ↗</a
+            >
+          </div>
+          <div id="belowcheck">
+            <div class="gh paper">
+              <small>CodeShouldBehave · 1 changed file in scope</small>
+              <p class="warning">Incomplete coverage · review required.</p>
+              <h3>
+                <code>submit_order</code> adds a check before
+                <code>save_order</code>
+              </h3>
+              <p>
+                <strong>Build time</strong> · <code>submit_order</code> now
+                returns a <code>Result</code>.
+              </p>
+              <p>
+                <strong>Runtime</strong> · The function can return an error
+                before <code>save_order</code>.
+              </p>
+              <div class="question">
+                Could a caller report success when <code>save_order</code> was
+                skipped?
+              </div>
+              <details>
+                <summary>Optimistic perspective</summary>
+                <p>
+                  Does the continuation path still reach
+                  <code>save_order</code> exactly once?
+                </p>
+              </details>
+              <details>
+                <summary>Pessimistic perspective</summary>
+                <p>
+                  Could a caller ignore the result of
+                  <code>submit_order</code> and assume
+                  <code>save_order</code> ran?
+                </p>
+              </details>
+              <a
+                class="ink"
+                href="https://github.com/SSC-SDE/CodeShouldBehave-Action/pull/3/files"
+                target="_blank"
+                >Compare changes on GitHub ↗</a
+              >
+            </div>
+          </div>
+        </section>
+        <section id="start" class="install">
+          <div>
+            <h2>Review your own Rust changes.</h2>
+            <p>
+              Use GitHub for a PR summary or run locally for the interactive
+              report. Neither runs your application.
+            </p>
+          </div>
+          <div>
+            <details open>
+              <summary>GitHub Action · v0.2.0</summary>
+              <p>
+                Save as <code>.github/workflows/review.yml</code> in a public
+                repository. Open a same-repository PR, then go to Checks →
+                Behaviour review → Summary.
+              </p>
+              <pre>
+name: Behaviour review
+on: pull_request
+permissions: {}
+jobs:
+  review:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: SSC-SDE/CodeShouldBehave-Action@e325e73e8d85a17cb389639cfbbadd535558ce59 # v0.2.0</pre
+              >
+              <a
+                href="https://github.com/marketplace/actions/codeshouldbehave-architecture-review"
+                target="_blank"
+                >Open Marketplace ↗</a
+              >
+            </details>
+            <details>
+              <summary>Linux CLI · v0.2.0-rc.6</summary>
+              <p>
+                <a
+                  target="_blank"
+                  href="https://github.com/SSC-SDE/CodeShouldBehave/releases/tag/v0.2.0-rc.6"
+                  >Download and verify the CLI</a
+                >
+                for Linux AMD64 or ARM64. From a clean checkout:
+              </p>
+              <pre>
+csb review --repo . --base "$(git rev-parse HEAD~1)" \
+  --head "$(git rev-parse HEAD)" --out-dir review/
+csb verify --dir review/
+csb serve --dir review/ --open</pre
+              >
+            </details>
+            <details>
+              <summary>Docker · v0.2.0-rc.6</summary>
+              <pre>
+docker pull ghcr.io/ssc-sde/csb:v0.2.0-rc.6
+docker run --rm ghcr.io/ssc-sde/csb:v0.2.0-rc.6 version</pre
+              >
+              <a
+                target="_blank"
+                href="https://github.com/SSC-SDE/CodeShouldBehave/pkgs/container/csb"
+                >View image ↗</a
+              >
+            </details>
+          </div>
+        </section>
+      </main>
+      <footer>
+        Made for humans by humans with love.
+        <div>
+          <a href="workspace/">Published workspace</a
+          ><a
+            href="https://github.com/SSC-SDE/CodeShouldBehave/blob/main/LICENSE"
+            >MIT license</a
+          >
+        </div>
+        <a href="THIRD_PARTY_NOTICES.md">Notices</a>
+      </footer>
+    </div>
+  </body>
+</html>
