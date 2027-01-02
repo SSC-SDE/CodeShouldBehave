@@ -1,0 +1,51 @@
+#view-overview .trace {
+  margin-top:1.4rem;
+  .trace-toolbar,.trace-options,.trace-steps{display:flex;align-items:center;flex-wrap:wrap;gap:.65rem}
+  .trace-toolbar{justify-content:space-between;margin:1rem 0}
+  .trace-options{gap:1rem}
+  button{min-height:44px;font-size:1rem}
+  button[aria-pressed]{border-bottom:3px solid transparent}
+  button[aria-pressed=true]{color:var(--accent);border-color:currentColor;font-weight:600}
+  .trace-options:not([aria-label='Layout']){padding:4px;gap:0;border-radius:7px;background:var(--surface)}
+  .trace-options:not([aria-label='Layout']) button{border:0;padding:0 .7rem;border-radius:4px}
+  .trace-options:not([aria-label='Layout']) button[aria-pressed=true]{background:var(--on);box-shadow:0 1px 3px #20252222}
+  .trace-split{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:1.5rem}
+  .trace-panel{border-top:2px solid var(--soft);padding-top:.75rem}
+  .trace-panel:last-child{border-color:var(--accent)}
+  .trace-panel h2{font:normal 1.8rem/1.2 var(--serif);letter-spacing:-.03em;margin:0 0 .9rem}
+  .trace-panel:last-child h2,.trace-toolbar>button{color:var(--accent)}
+  .trace-lanes,.trace-track{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));position:relative;text-align:center}
+  .trace-lanes span{background:var(--surface);padding:.55rem 0;margin:0 2px;font-weight:600;letter-spacing:-.025em;border-radius:4px}
+  .trace-lanes .idle{background:transparent;color:var(--muted);font-weight:400;outline:1px dashed var(--soft);outline-offset:-1px}
+  .trace-track{height:20rem;isolation:isolate}
+  .trace-line{width:1px;justify-self:center;background:repeating-linear-gradient(var(--soft) 0 5px,transparent 5px 10px);z-index:-2}
+  .trace-life{position:absolute;width:10px;margin-left:-5px;z-index:-1;border:1px solid var(--soft);background:var(--surface);border-radius:2px}
+  .trace-panel:last-child .trace-life,.trace-walk .trace-life{background:var(--tint);border-color:var(--accent)}
+  .trace-message{position:absolute;border-bottom:2px solid currentColor;line-height:1.25}
+  .trace-message.reply{border-bottom-style:dashed;border-width:1.5px}
+  .trace-message:after{content:'';position:absolute;right:3px;bottom:-6px;border:5px solid transparent;border-left:9px solid currentColor;border-right:0}
+  .trace-message.reply:after{right:auto;left:3px;transform:rotate(180deg)}
+  .trace-message span{position:absolute;bottom:5px;left:50%;transform:translateX(-50%);width:max-content;max-width:185%;background:var(--paper);padding:2px 4px;letter-spacing:-.02em;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+  .changed-call{color:var(--accent);font-weight:600}
+  .trace-shared .trace-track{height:16rem}
+  .trace-shared .trace-lanes{margin-left:7rem}
+  .trace-shared .trace-panel{display:grid;grid-template-columns:7rem 1fr;align-items:center;border-top:0;padding:0}
+  .trace-shared .trace-panel+.trace-panel{border-top:1px solid var(--line)}
+  .trace-walk .trace-track{height:22rem}
+  .trace-walk .current-call span{color:var(--accent);background:var(--tint);padding:.3rem .5rem;border-radius:4px;font-weight:600}
+  .trace-walk .trace-toolbar:last-child{border-top:1px solid var(--line);padding-top:1rem}
+  .trace-walk p{flex:1 1 16rem;font:normal 1.35rem/1.4 var(--serif)}
+  .trace-steps{font-variant-numeric:tabular-nums}
+  .trace-steps button{width:44px;height:44px;text-align:center;font-size:1.4rem;border:1px solid var(--soft);border-radius:50%;color:var(--accent)}
+  .trace-steps button:enabled:hover{background:var(--tint)}
+  @media(max-width:1050px){.trace-split{grid-template-columns:1fr}}
+  @media(max-width:760px){
+    .trace-options{gap:.75rem}
+    .trace-shared .trace-lanes{margin:0;position:sticky;top:0;background:var(--paper);z-index:2}
+    .trace-shared .trace-panel{display:block;padding-top:.6rem}
+    .trace-panel h2{margin-bottom:.35rem;font-size:1.55rem}
+    .trace-lanes span{margin:0 1px;letter-spacing:-.04em}
+    .trace-walk .trace-toolbar:last-child{flex-direction:column-reverse;align-items:flex-start}
+    .trace-walk p{flex:auto}
+  }
+}
