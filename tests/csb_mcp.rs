@@ -273,6 +273,7 @@ fn serves_a_bounded_review_of_committed_architecture_changes() {
             true,
             "incomplete",
         ),
+        (&clean, &broken, "PARTIAL_FAILURE", true, "partial failure"),
         (&broken, &still_broken, "FAILED", true, "analysis failed"),
     ] {
         let commits = json!({"base":from,"head":to});
@@ -290,9 +291,7 @@ fn serves_a_bounded_review_of_committed_architecture_changes() {
         let data = &report["result"]["structuredContent"];
         let path = Path::new(data["html_path"].as_str().unwrap());
         let manifest = flowdiff::csb_site::verify(path.parent().unwrap()).unwrap();
-        if outcome.starts_with("SUCCESS_") {
-            assert_eq!(manifest.incomplete, incomplete);
-        }
+        assert_eq!(manifest.incomplete, incomplete, "{outcome}");
     }
     drop(input);
     assert!(server.wait().unwrap().success());
